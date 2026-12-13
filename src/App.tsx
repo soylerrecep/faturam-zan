@@ -614,19 +614,61 @@ export default function App() {
           cloudData.mizanMovements.length > 0 ||
           cloudData.companies.length > 1;
 
-        // If this browser is already linked to this Google account, always pull the latest cloud state seamlessly
-        if (previouslySyncedUid === firebaseUser.uid || !localHasMeaningfulData) {
-          if (cloudHasMeaningfulData || previouslySyncedUid === firebaseUser.uid) {
-            applyCloudPayloadToState(cloudData);
-            cloudMetaRef.current = cloudResult.meta;
+        // If local has data and cloud has data, compare or prefer local / prompt conflict
+        if (cloudHasMeaningfulData && localHasMeaningfulData) {
+          const sameStock =
+            localData.mizanStockItems.length === cloudData.mizanStockItems.length &&
+            localData.mizanMovements.length === cloudData.mizanMovements.length &&
+            localData.companies.join('|') === cloudData.companies.join('|');
+
+          if (sameStock) {
             localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+            cloudMetaRef.current = cloudResult.meta;
             setCloudHydratedUid(firebaseUser.uid);
             setSyncStatus('synced');
-            if (previouslySyncedUid !== firebaseUser.uid) {
-              showToast('☁️ Google hesabınızdaki tüm Mizan verileri bu cihaza yüklendi!');
-            }
             return;
           }
+
+          // If local has more or equal movements/stock than cloud, keep local and push to cloud!
+          if (
+            localData.mizanStockItems.length >= cloudData.mizanStockItems.length &&
+            localData.mizanMovements.length >= cloudData.mizanMovements.length
+          ) {
+            const syncedMeta = await syncWorkspaceDiffToCloud(
+              firebaseUser.uid,
+              firebaseUser,
+              localData,
+              cloudResult.meta
+            );
+            localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+            cloudMetaRef.current = syncedMeta;
+            setCloudHydratedUid(firebaseUser.uid);
+            setSyncStatus('synced');
+            showToast('☁️ Bu cihazdaki güncel verileriniz Google hesabınıza başarıyla kaydedildi!');
+            return;
+          }
+
+          setCloudConflictModal({
+            user: firebaseUser,
+            cloudData,
+            cloudMeta: cloudResult.meta,
+            localSummaryCount:
+              localData.mizanStockItems.length + localData.mizanMovements.length,
+            cloudSummaryCount:
+              cloudData.mizanStockItems.length + cloudData.mizanMovements.length,
+          });
+          setSyncStatus('idle');
+          return;
+        }
+
+        if (cloudHasMeaningfulData && !localHasMeaningfulData) {
+          applyCloudPayloadToState(cloudData);
+          cloudMetaRef.current = cloudResult.meta;
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          setCloudHydratedUid(firebaseUser.uid);
+          setSyncStatus('synced');
+          showToast('☁️ Google hesabınızdaki tüm Mizan verileri bu cihaza yüklendi!');
+          return;
         }
 
         if (!cloudHasMeaningfulData) {
