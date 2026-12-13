@@ -38,10 +38,17 @@ import {
 } from 'lucide-react';
 import { MizanStockItem, MizanMovement, MasterExcelRow, ProcessedInvoice } from '../types';
 import { formatCurrency, formatNumber, exportStockTemplateExcel } from '../lib/excelExport';
-import { inferCategoryForProduct, findMizanStockMatch } from '../lib/categoryInferrer';
-import { toTurkishLower, turkishEqual, turkishIncludes } from '../lib/turkishUtils';
+import { inferCategoryForProduct, findMizanStockMatch, resolveExcelCategory } from '../lib/categoryInferrer';
+import {
+  toTurkishLower,
+  turkishEqual,
+  turkishIncludes,
+  isNegativeStockExemptCategory,
+  isGunSonlariCategory,
+} from '../lib/turkishUtils';
 import { MizanInvoiceModal } from './MizanInvoiceModal';
 import * as XLSX from 'xlsx';
+import { ExcelStockReviewModal, ExcelStockReviewItem } from './ExcelStockReviewModal';
 
 interface MizanViewProps {
   stockItems: MizanStockItem[];
@@ -62,7 +69,7 @@ interface MizanViewProps {
   onClearMizan: () => void;
   onDeleteStockItem: (id: string) => void;
   onUpdateStockItem?: (id: string, updatedFields: Partial<MizanStockItem>) => void;
-  onSwitchToScan: () => void;
+  onSwitchToScan?: () => void;
   mizanCategories?: string[];
   onAddCategory?: (categoryName: string) => void;
   onDeleteCategory?: (categoryName: string) => void;
@@ -75,6 +82,16 @@ interface MizanViewProps {
     targetStockItemId: string,
     quantityToDeduct: number,
     note?: string
+  ) => void;
+  onAddGunSonuEntries?: (
+    categoryName: string,
+    entries: {
+      tarih: string;
+      kdvDahil: number;
+      kdvOrani: number;
+      belgeNo?: string;
+    }[],
+    groupingMode?: 'consolidated' | 'per_date'
   ) => void;
 }
 
@@ -106,6 +123,7 @@ export const MizanView: React.FC<MizanViewProps> = ({
   onDeductFromMizan,
   onIssueInvoice,
   onReconcileNegativeStock,
+  onAddGunSonuEntries,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<'kategori' | 'tum-stok' | 'hareketler' | 'kategoriler' | 'eksi-stoklar'>('kategori');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -170,14 +188,23 @@ export const MizanView: React.FC<MizanViewProps> = ({
   const [reconcileNote, setReconcileNote] = useState<string>('');
 
   // Form state for manual adjustment
-  const [manualForm, setManualForm] = useState({
+  const [manualForm, setManualForm] = useState<{
+    urunAdi: string;
+    kategori: string;
+    birim: string;
+    miktar: number | string;
+    birimFiyat: number | string;
+    kdvOrani: number;
+    islemTipi: 'giris' | 'cikis';
+    faturaNo: string;
+  }>({
     urunAdi: '',
     kategori: mizanCategories[0] || 'Genel Gider',
     birim: 'Adet',
     miktar: 1,
-    birimFiyat: 0,
+    birimFiyat: '',
     kdvOrani: 20,
-    islemTipi: 'giris' as 'giris' | 'cikis',
+    islemTipi: 'giris',
     faturaNo: 'Manuel Düzeltme',
   });
 
@@ -186,6 +213,371 @@ export const MizanView: React.FC<MizanViewProps> = ({
   const [clearMath, setClearMath] = useState({ num1: 7, num2: 8, expectedAnswer: 56 });
   const [clearUserInput, setClearUserInput] = useState('');
   const [clearError, setClearError] = useState<string | null>(null);
+
+  // 📊 Excel Stok Giriş/Çıkış Rapor ve Düzenleme Ekranı Durumları
+  const [isExcelReviewModalOpen, setIsExcelReviewModalOpen] = useState(false);
+  const [excelReviewItems, setExcelReviewItems] = useState<ExcelStockReviewItem[]>([]);
+  const [excelReviewSource, setExcelReviewSource] = useState<string>('Excel Dosyası');
+
+  // 📅 GÜN SONLARI KATEGORİSİNE ÖZEL GÜN SONU / Z RAPORU GİRİŞİ DURUMLARI
+  interface GunSonuRowItem {
+    id: string;
+    tarih: string; // ISO format: YYYY-MM-DD
+    tarihInput: string; // Ekranda görünen Türkçe format: DD.MM.YYYY
+    kdvDahil: string | number;
+    kdvOrani: number;
+    belgeNo: string;
+  }
+
+  // ISO tarihi (YYYY-MM-DD) Türkçe gösterime (DD.MM.YYYY) çevirir
+  const formatIsoToTurkishDisplay = (iso: string): string => {
+    if (!iso) return '';
+    const parts = iso.split('-');
+    if (parts.length === 3) {
+      return `${parts[2]}.${parts[1]}.${parts[0]}`;
+    }
+    return iso;
+  };
+
+  // Akıllı tarih ayrıştırıcı: 1506 -> 15.06.2026, 15.06 -> 15.06.2026, 150626 -> 15.06.2026
+  const parseSmartTurkishDate = (
+    rawInput: string,
+    targetYear: number = activeYear || 2026
+  ): { isoDate: string; displayDate: string; isValid: boolean } => {
+    if (!rawInput) {
+      return { isoDate: '', displayDate: '', isValid: false };
+    }
+
+    const trimmed = rawInput.trim();
+    const yr = targetYear || 2026;
+
+    // 1) 4 haneli sayı: "1506" -> 15. Gün, 06. Ay -> 15.06.[targetYear]
+    const fourDigit = trimmed.match(/^(\d{2})(\d{2})$/);
+    if (fourDigit) {
+      const day = parseInt(fourDigit[1], 10);
+      const month = parseInt(fourDigit[2], 10);
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+        const dd = String(day).padStart(2, '0');
+        const mm = String(month).padStart(2, '0');
+        return {
+          isoDate: `${yr}-${mm}-${dd}`,
+          displayDate: `${dd}.${mm}.${yr}`,
+          isValid: true,
+        };
+      }
+    }
+
+    // 2) 3 haneli sayı: "106" (01.06) veya "156" (15.06)
+    if (/^\d{3}$/.test(trimmed)) {
+      // Önce GG.A dene (örn: 156 -> 15. Gün, 6. Ay)
+      const dayB = parseInt(trimmed.slice(0, 2), 10);
+      const monthB = parseInt(trimmed.slice(2, 3), 10);
+      if (dayB >= 1 && dayB <= 31 && monthB >= 1 && monthB <= 12) {
+        const dd = String(dayB).padStart(2, '0');
+        const mm = String(monthB).padStart(2, '0');
+        return {
+          isoDate: `${yr}-${mm}-${dd}`,
+          displayDate: `${dd}.${mm}.${yr}`,
+          isValid: true,
+        };
+      }
+      // Sonra G.AA dene (örn: 106 -> 1. Gün, 06. Ay)
+      const dayA = parseInt(trimmed.slice(0, 1), 10);
+      const monthA = parseInt(trimmed.slice(1, 3), 10);
+      if (dayA >= 1 && dayA <= 31 && monthA >= 1 && monthA <= 12) {
+        const dd = String(dayA).padStart(2, '0');
+        const mm = String(monthA).padStart(2, '0');
+        return {
+          isoDate: `${yr}-${mm}-${dd}`,
+          displayDate: `${dd}.${mm}.${yr}`,
+          isValid: true,
+        };
+      }
+    }
+
+    // 3) 6 haneli sayı: "150626" -> 15.06.2026
+    const sixDigit = trimmed.match(/^(\d{2})(\d{2})(\d{2})$/);
+    if (sixDigit) {
+      const day = parseInt(sixDigit[1], 10);
+      const month = parseInt(sixDigit[2], 10);
+      const ySuffix = parseInt(sixDigit[3], 10);
+      const fullYear = 2000 + ySuffix;
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+        const dd = String(day).padStart(2, '0');
+        const mm = String(month).padStart(2, '0');
+        return {
+          isoDate: `${fullYear}-${mm}-${dd}`,
+          displayDate: `${dd}.${mm}.${fullYear}`,
+          isValid: true,
+        };
+      }
+    }
+
+    // 4) 8 haneli sayı: "15062026" -> 15.06.2026
+    const eightDigit = trimmed.match(/^(\d{2})(\d{2})(\d{4})$/);
+    if (eightDigit) {
+      const day = parseInt(eightDigit[1], 10);
+      const month = parseInt(eightDigit[2], 10);
+      const year = parseInt(eightDigit[3], 10);
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+        const dd = String(day).padStart(2, '0');
+        const mm = String(month).padStart(2, '0');
+        return {
+          isoDate: `${year}-${mm}-${dd}`,
+          displayDate: `${dd}.${mm}.${year}`,
+          isValid: true,
+        };
+      }
+    }
+
+    // 5) Ayraçlı yazım: '.', '/', '-', ' ' (örn: "15.06", "15/6", "15.06.2026", "15.06.26")
+    const separated = trimmed.match(/^(\d{1,2})[./\-\s](\d{1,2})(?:[./\-\s](\d{2,4}))?$/);
+    if (separated) {
+      const day = parseInt(separated[1], 10);
+      const month = parseInt(separated[2], 10);
+      let year = yr;
+      if (separated[3]) {
+        const py = parseInt(separated[3], 10);
+        year = separated[3].length === 2 ? 2000 + py : py;
+      }
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+        const dd = String(day).padStart(2, '0');
+        const mm = String(month).padStart(2, '0');
+        return {
+          isoDate: `${year}-${mm}-${dd}`,
+          displayDate: `${dd}.${mm}.${year}`,
+          isValid: true,
+        };
+      }
+    }
+
+    // 6) ISO format: "YYYY-MM-DD"
+    const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (isoMatch) {
+      const year = parseInt(isoMatch[1], 10);
+      const month = parseInt(isoMatch[2], 10);
+      const day = parseInt(isoMatch[3], 10);
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+        const dd = String(day).padStart(2, '0');
+        const mm = String(month).padStart(2, '0');
+        return {
+          isoDate: `${year}-${mm}-${dd}`,
+          displayDate: `${dd}.${mm}.${year}`,
+          isValid: true,
+        };
+      }
+    }
+
+    return { isoDate: trimmed, displayDate: trimmed, isValid: false };
+  };
+
+  const [isGunSonuModalOpen, setIsGunSonuModalOpen] = useState(false);
+  const [gunSonuCategoryTarget, setGunSonuCategoryTarget] = useState<string>('Gün Sonları');
+  const [gunSonuRows, setGunSonuRows] = useState<GunSonuRowItem[]>([]);
+  const [gunSonuGroupingMode, setGunSonuGroupingMode] = useState<'consolidated' | 'per_date'>('consolidated');
+  const [gunSonuError, setGunSonuError] = useState<string | null>(null);
+  const [isQuickPasteOpen, setIsQuickPasteOpen] = useState(false);
+  const [quickPasteText, setQuickPasteText] = useState('');
+
+  // Gün Sonları kategorisi var mı kontrolü (Örn: 'Gün Sonları', 'Gün Sonu', 'Gun Sonlari')
+  const gunSonlariCategoryName = useMemo(() => {
+    return mizanCategories.find((c) => isGunSonlariCategory(c)) || null;
+  }, [mizanCategories]);
+
+  const handleOpenGunSonuModal = (catName?: string) => {
+    const targetCat = catName || gunSonlariCategoryName || 'Gün Sonları';
+    setGunSonuCategoryTarget(targetCat);
+    setGunSonuError(null);
+    setIsQuickPasteOpen(false);
+    setQuickPasteText('');
+
+    const today = new Date();
+    const rows: GunSonuRowItem[] = [];
+    for (let i = 0; i < 3; i++) {
+      const d = new Date(today);
+      d.setDate(d.getDate() - i);
+      const iso = d.toISOString().slice(0, 10);
+      rows.push({
+        id: `gs-${Date.now()}-${i}-${Math.random().toString(36).substr(2, 4)}`,
+        tarih: iso,
+        tarihInput: formatIsoToTurkishDisplay(iso),
+        kdvDahil: '',
+        kdvOrani: 20,
+        belgeNo: '',
+      });
+    }
+    setGunSonuRows(rows);
+    setIsGunSonuModalOpen(true);
+  };
+
+  const handleAddGunSonuRow = () => {
+    const lastRow = gunSonuRows[gunSonuRows.length - 1];
+    let nextDate = new Date().toISOString().slice(0, 10);
+    if (lastRow && lastRow.tarih) {
+      const d = new Date(lastRow.tarih);
+      d.setDate(d.getDate() - 1);
+      if (!isNaN(d.getTime())) {
+        nextDate = d.toISOString().slice(0, 10);
+      }
+    }
+    setGunSonuRows((prev) => [
+      ...prev,
+      {
+        id: `gs-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+        tarih: nextDate,
+        tarihInput: formatIsoToTurkishDisplay(nextDate),
+        kdvDahil: '',
+        kdvOrani: lastRow ? lastRow.kdvOrani : 20,
+        belgeNo: '',
+      },
+    ]);
+  };
+
+  const handleGenerateGunSonuDays = (daysCount: number) => {
+    const today = new Date();
+    const rows: GunSonuRowItem[] = [];
+    for (let i = 0; i < daysCount; i++) {
+      const d = new Date(today);
+      d.setDate(d.getDate() - i);
+      const iso = d.toISOString().slice(0, 10);
+      rows.push({
+        id: `gs-${Date.now()}-${i}-${Math.random().toString(36).substr(2, 4)}`,
+        tarih: iso,
+        tarihInput: formatIsoToTurkishDisplay(iso),
+        kdvDahil: '',
+        kdvOrani: 20,
+        belgeNo: '',
+      });
+    }
+    setGunSonuRows(rows);
+  };
+
+  const handleRemoveGunSonuRow = (id: string) => {
+    if (gunSonuRows.length <= 1) {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      setGunSonuRows([
+        {
+          id: `gs-${Date.now()}-reset`,
+          tarih: todayIso,
+          tarihInput: formatIsoToTurkishDisplay(todayIso),
+          kdvDahil: '',
+          kdvOrani: 20,
+          belgeNo: '',
+        },
+      ]);
+      return;
+    }
+    setGunSonuRows((prev) => prev.filter((r) => r.id !== id));
+  };
+
+  const handleSetAllGunSonuKdvRates = (rate: number) => {
+    setGunSonuRows((prev) => prev.map((r) => ({ ...r, kdvOrani: rate })));
+  };
+
+  const handleApplyQuickPaste = () => {
+    if (!quickPasteText.trim()) return;
+    const lines = quickPasteText.trim().split('\n');
+    const parsedRows: GunSonuRowItem[] = [];
+
+    lines.forEach((line, idx) => {
+      const parts = line.split(/[\t,;]+/).map((p) => p.trim()).filter(Boolean);
+      if (parts.length >= 2) {
+        const rawDate = parts[0];
+        const amountPart = parts[1];
+
+        const parsedDate = parseSmartTurkishDate(rawDate, activeYear);
+        const iso = parsedDate.isValid ? parsedDate.isoDate : rawDate;
+        const display = parsedDate.isValid ? parsedDate.displayDate : rawDate;
+
+        const cleanAmount = amountPart.replace(/\./g, '').replace(',', '.').replace(/[^0-9.-]/g, '');
+        const numAmount = parseFloat(cleanAmount);
+
+        if (!isNaN(numAmount) && numAmount > 0) {
+          parsedRows.push({
+            id: `gs-paste-${Date.now()}-${idx}`,
+            tarih: iso,
+            tarihInput: display,
+            kdvDahil: numAmount,
+            kdvOrani: 20,
+            belgeNo: parts[2] || '',
+          });
+        }
+      }
+    });
+
+    if (parsedRows.length > 0) {
+      setGunSonuRows(parsedRows);
+      setIsQuickPasteOpen(false);
+      setQuickPasteText('');
+      setGunSonuError(null);
+    } else {
+      setGunSonuError('Yapıştırılan metinden geçerli tarih ve tutar tespit edilemedi. Örnek format: 1506 [Tab/Virgül] 15000 veya 15.06.2026 [Tab/Virgül] 15000');
+    }
+  };
+
+  const handleSaveGunSonuEntries = (e: React.FormEvent) => {
+    e.preventDefault();
+
+    // Kaydetmeden önce varsa güncellenmemiş veya serbest yazılmış tarihleri ayrıştırıp doğrula
+    const normalizedRows = gunSonuRows.map((r) => {
+      let effectiveIso = r.tarih;
+      if (r.tarihInput && r.tarihInput.trim()) {
+        const parsed = parseSmartTurkishDate(r.tarihInput, activeYear);
+        if (parsed.isValid) {
+          effectiveIso = parsed.isoDate;
+        }
+      }
+      return {
+        ...r,
+        tarih: effectiveIso,
+      };
+    });
+
+    const valid = normalizedRows.filter(
+      (r) => Number(r.kdvDahil) > 0 && r.tarih && r.tarih.trim() !== ''
+    );
+
+    if (valid.length === 0) {
+      setGunSonuError('Lütfen en az bir satıra geçerli tarih ve KDV dahil miktar giriniz.');
+      return;
+    }
+
+    if (onAddGunSonuEntries) {
+      onAddGunSonuEntries(
+        gunSonuCategoryTarget,
+        valid.map((r) => ({
+          tarih: r.tarih,
+          kdvDahil: Number(r.kdvDahil),
+          kdvOrani: r.kdvOrani,
+          belgeNo: r.belgeNo.trim() || undefined,
+        })),
+        gunSonuGroupingMode
+      );
+    } else {
+      // Fallback
+      valid.forEach((r) => {
+        const gross = Number(r.kdvDahil);
+        const net = Number((gross / (1 + r.kdvOrani / 100)).toFixed(2));
+        onAddManualMovement({
+          urunAdi:
+            gunSonuGroupingMode === 'per_date'
+              ? `Gün Sonu Satışı (${formatIsoToTurkishDisplay(r.tarih) || r.tarih})`
+              : `Gün Sonu Satışları (%${r.kdvOrani} KDV)`,
+          kategori: gunSonuCategoryTarget,
+          birim: 'TL',
+          miktar: net,
+          birimFiyat: 1,
+          kdvOrani: r.kdvOrani,
+          islemTipi: 'cikis',
+          faturaNo: r.belgeNo.trim() || `Z Raporu (${formatIsoToTurkishDisplay(r.tarih) || r.tarih})`,
+        });
+      });
+    }
+
+    setIsGunSonuModalOpen(false);
+    setGunSonuRows([]);
+    setGunSonuError(null);
+  };
 
   // Pagination states for high performance with thousands of items
   const [allStockPageSize, setAllStockPageSize] = useState<number>(100);
@@ -335,9 +727,12 @@ export const MizanView: React.FC<MizanViewProps> = ({
     return filteredMovements.slice(start, start + movPageSize);
   }, [filteredMovements, safeMovPage, movPageSize]);
 
-  // Negative stock items (miktarı eksiye düşmüş olan ürünler - tüm kategoriler)
+  // Negative stock items (miktarı eksiye düşmüş olan ürünler)
+  // Mizan kuralı: "Muhtelif" ve "Gün Sonları" kategorisindeki ürünler eksiye düşse dahi eksi stoklara ve açık raporlarına dahil edilmez
   const negativeStockItems = useMemo(() => {
-    return stockItems.filter((it) => it.kalanMiktar < 0);
+    return stockItems.filter(
+      (it) => it.kalanMiktar < 0 && !isNegativeStockExemptCategory(it.kategori)
+    );
   }, [stockItems]);
 
   const totalNegativeCount = negativeStockItems.length;
@@ -697,7 +1092,7 @@ export const MizanView: React.FC<MizanViewProps> = ({
       kategori: mizanCategories[0] || 'Genel Gider',
       birim: 'Adet',
       miktar: 1,
-      birimFiyat: 0,
+      birimFiyat: '',
       kdvOrani: 20,
       islemTipi: 'giris',
       faturaNo: 'Manuel Düzeltme',
@@ -722,9 +1117,6 @@ export const MizanView: React.FC<MizanViewProps> = ({
           return;
         }
 
-        const rowsToAdd: MasterExcelRow[] = [];
-        const rowsToDeduct: MasterExcelRow[] = [];
-
         const parseExcelNum = (val: any, defaultVal: number): number => {
           if (val === undefined || val === null || val === '') return defaultVal;
           if (typeof val === 'number') return isNaN(val) ? defaultVal : val;
@@ -733,17 +1125,20 @@ export const MizanView: React.FC<MizanViewProps> = ({
           return isNaN(num) ? defaultVal : num;
         };
 
+        const parsedReviewItems: ExcelStockReviewItem[] = [];
+
         data.forEach((row, idx) => {
-          let kategoriStr = row['Kategori'] || row['kategori'] || row['KATEGORİ'];
+          const rawCat =
+            row['Kategori'] ??
+            row['kategori'] ??
+            row['KATEGORİ'] ??
+            row['Kategori Adı'] ??
+            row['kategoriAdi'] ??
+            row['KATEGORİ ADI'];
           const urunAdi = row['Ürün Adı'] || row['urunAdi'] || row['Ürün/Hizmet Adı'] || `Ürün ${idx + 1}`;
 
-          // Check if product exists in Mizan stock
-          const mizanMatch = findMizanStockMatch(String(urunAdi), stockItems);
-          if (mizanMatch && mizanMatch.kategori) {
-            kategoriStr = mizanMatch.kategori;
-          } else if (!kategoriStr || String(kategoriStr).trim() === '' || String(kategoriStr).trim() === 'Diğer' || String(kategoriStr).trim() === 'Genel Gider') {
-            kategoriStr = inferCategoryForProduct(String(urunAdi), mizanCategories, stockItems);
-          }
+          // Kullanıcı Kuralı: Excel'de yazıldıysa o kategori; yazılmadıysa Mizan'da o stok varsa o kategori; yoksa 'Kategori Giriniz'
+          const kategoriStr = resolveExcelCategory(rawCat, String(urunAdi), stockItems);
 
           const miktar = parseExcelNum(
             row['Miktar'] ?? row['miktar'] ?? row['MİKTAR'] ?? row['Miktar (B)'],
@@ -759,44 +1154,51 @@ export const MizanView: React.FC<MizanViewProps> = ({
             20
           );
           const islemTipiStr = String(row['İşlem Tipi (Giriş/Çıkış)'] || row['islemTipi'] || row['İşlem Tipi'] || 'Giriş').toLowerCase();
+          const islemTipi: 'giris' | 'cikis' =
+            islemTipiStr.includes('çıkış') || islemTipiStr.includes('cikis') || islemTipiStr.includes('çikis')
+              ? 'cikis'
+              : 'giris';
 
-          if (onAddCategory && !mizanCategories.some((c) => c.toLowerCase() === String(kategoriStr).toLowerCase())) {
-            onAddCategory(String(kategoriStr));
-          }
-
-          const masterRow: MasterExcelRow = {
-            id: `import-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+          parsedReviewItems.push({
+            id: `import-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
             urunAdi: String(urunAdi),
             miktar,
             birim: String(birim),
             fiyat,
             kdvOrani,
-            kategori: String(kategoriStr),
-            sourceInvoiceNo: 'Excel Toplu Yükleme',
-          };
-
-          if (islemTipiStr.includes('çıkış') || islemTipiStr.includes('cikis') || islemTipiStr.includes('çikis')) {
-            rowsToDeduct.push(masterRow);
-          } else {
-            rowsToAdd.push(masterRow);
-          }
+            kategori: String(kategoriStr || 'Genel Gider'),
+            islemTipi,
+            belgeNo: String(row['Belge No'] || row['Fatura No'] || row['Z No'] || file.name),
+            sourceInvoiceNo: file.name,
+          });
         });
 
-        if (rowsToAdd.length > 0 && onAddToMizan) {
-          onAddToMizan(rowsToAdd);
+        if (parsedReviewItems.length > 0) {
+          setExcelReviewItems(parsedReviewItems);
+          setExcelReviewSource(`Excel Dosyası: ${file.name}`);
+          setIsExcelReviewModalOpen(true);
+        } else {
+          alert('Excel dosyasında okunabilir ürün kalemi bulunamadı.');
         }
-        if (rowsToDeduct.length > 0 && onDeductFromMizan) {
-          onDeductFromMizan(rowsToDeduct);
-        }
-
-        alert(`✅ Excel'den ${data.length} kalem ürün başarıyla Mizana aktarıldı!`);
       } catch (err) {
         console.error(err);
-        alert('Excel dosyası okunurken hata oluştu. Lütfen taslak formata uygun olduğundan emin olun.');
+        alert('Excel dosyası okunurken hata oluştu. Lütfen geçerli bir Excel veya CSV dosyası seçiniz.');
       }
     };
     reader.readAsBinaryString(file);
     e.target.value = '';
+  };
+
+  const handleCommitExcelReview = (
+    approvedGirisRows: MasterExcelRow[],
+    approvedCikisRows: MasterExcelRow[]
+  ) => {
+    if (approvedGirisRows.length > 0 && onAddToMizan) {
+      onAddToMizan(approvedGirisRows);
+    }
+    if (approvedCikisRows.length > 0 && onDeductFromMizan) {
+      onDeductFromMizan(approvedCikisRows);
+    }
   };
 
   return (
@@ -1040,6 +1442,18 @@ export const MizanView: React.FC<MizanViewProps> = ({
               <span>Manuel Stok İşlemi</span>
             </button>
 
+            {gunSonlariCategoryName && (
+              <button
+                type="button"
+                onClick={() => handleOpenGunSonuModal(gunSonlariCategoryName)}
+                className="px-3.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800 font-bold text-xs rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                title="GÜN SONLARI kategorisine alt alta tarih ve KDV dahil miktar girerek mizanı eksi olarak düşür"
+              >
+                <Calendar className="w-3.5 h-3.5 text-emerald-600" />
+                <span>📅 Gün Sonu Ekle</span>
+              </button>
+            )}
+
             <button
               onClick={() => setIsInvoiceModalOpen(true)}
               className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-lg transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer"
@@ -1069,10 +1483,10 @@ export const MizanView: React.FC<MizanViewProps> = ({
 
             <label
               className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-bold text-xs rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs"
-              title="Doldurduğunuz Excel dosyasını seçerek stokları Mizana aktarın"
+              title="Doldurduğunuz Excel dosyasını seçerek stok giriş ve çıkışlarını Mizana aktarın"
             >
               <UploadCloud className="w-3.5 h-3.5 text-emerald-700" />
-              <span>Excelden Stok Yükle</span>
+              <span>Excelden Stok Giriş Çıkış</span>
               <input
                 type="file"
                 accept=".xlsx, .xls, .csv"
@@ -1196,8 +1610,11 @@ export const MizanView: React.FC<MizanViewProps> = ({
                     const totalQty = inStockData
                       ? inStockData.items.reduce((s, i) => s + i.kalanMiktar, 0)
                       : 0;
+                    const isCatExempt = isNegativeStockExemptCategory(catName);
                     const negCountInCat = inStockData
-                      ? inStockData.items.filter((i) => i.kalanMiktar < 0).length
+                      ? inStockData.items.filter(
+                          (i) => i.kalanMiktar < 0 && !isNegativeStockExemptCategory(i.kategori)
+                        ).length
                       : 0;
 
                     return (
@@ -1205,7 +1622,11 @@ export const MizanView: React.FC<MizanViewProps> = ({
                         key={catName}
                         onClick={() => setSelectedCategory(catName)}
                         className={`bg-white border-2 rounded-xl p-4 transition-all duration-150 shadow-2xs hover:shadow-md cursor-pointer flex flex-col justify-between group hover:-translate-y-0.5 relative overflow-hidden ${
-                          negCountInCat > 0 ? 'border-rose-200 hover:border-rose-400' : 'border-slate-200 hover:border-indigo-500'
+                          negCountInCat > 0
+                            ? 'border-rose-200 hover:border-rose-400'
+                            : isCatExempt
+                            ? 'border-indigo-100 hover:border-indigo-400 bg-indigo-50/15'
+                            : 'border-slate-200 hover:border-indigo-500'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2 mb-3">
@@ -1213,7 +1634,9 @@ export const MizanView: React.FC<MizanViewProps> = ({
                             <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold transition-colors shrink-0 ${
                               negCountInCat > 0
                                 ? 'bg-rose-50 text-rose-600 group-hover:bg-rose-600 group-hover:text-white'
-                                : 'bg-indigo-50 text-indigo-600 group-hover:bg-indigo-600 group-hover:text-white'
+                                : isCatExempt
+                                ? 'bg-indigo-50 text-indigo-700 group-hover:bg-indigo-600 group-hover:text-white'
+                                : 'bg-slate-100 text-slate-600 group-hover:bg-indigo-600 group-hover:text-white'
                             }`}>
                               <Tag className="w-4 h-4" />
                             </div>
@@ -1222,13 +1645,21 @@ export const MizanView: React.FC<MizanViewProps> = ({
                                 {catName}
                               </h4>
                               <span className="text-[10px] text-slate-400">
-                                Mizan Kategorisi
+                                {isCatExempt ? 'Eksi Stok Muaf Kategori' : 'Mizan Kategorisi'}
                               </span>
                             </div>
                           </div>
 
                           <div className="flex items-center gap-1">
-                            {negCountInCat > 0 && (
+                            {isCatExempt && (
+                              <span
+                                className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                                title="Bu kategori (Muhtelif/Gün Sonları) eksi stok takibinden muaftır; eksiye düşse de eksi stok uyarısı vermez"
+                              >
+                                🛡️ Eksi Muaf
+                              </span>
+                            )}
+                            {negCountInCat > 0 && !isCatExempt && (
                               <span
                                 className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200 animate-pulse"
                                 title={`Bu kategoride ${negCountInCat} ürün eksi bakiyede`}
@@ -1293,6 +1724,21 @@ export const MizanView: React.FC<MizanViewProps> = ({
                             </span>
                           </div>
                         </div>
+
+                        {isGunSonlariCategory(catName) && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenGunSonuModal(catName);
+                            }}
+                            className="w-full mb-2 py-1.5 px-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800 rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-1.5 shadow-2xs cursor-pointer"
+                            title="Bu kategoriye tarih ve KDV dahil miktar yazarak gün sonu ekle"
+                          >
+                            <Calendar className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>📅 + Gün Sonu Ekle</span>
+                          </button>
+                        )}
 
                         {/* Button Action */}
                         <div className="w-full py-2 px-3 bg-slate-100 group-hover:bg-indigo-600 text-slate-700 group-hover:text-white font-bold text-xs rounded-lg transition-colors flex items-center justify-between">
@@ -1380,6 +1826,17 @@ export const MizanView: React.FC<MizanViewProps> = ({
                         <span>Kategoriyi Sil</span>
                       </button>
                     )}
+                    {isGunSonlariCategory(selectedCategory) && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenGunSonuModal(selectedCategory)}
+                        className="px-3.5 py-1.5 bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-bold text-xs rounded-lg transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+                        title="GÜN SONLARI kategorisine alt alta tarih ve KDV dahil miktar girerek mizanı eksi olarak düşür"
+                      >
+                        <Calendar className="w-3.5 h-3.5" />
+                        <span>📅 + Gün Sonu (Z Raporu) Ekle</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -1408,9 +1865,21 @@ export const MizanView: React.FC<MizanViewProps> = ({
                         "{selectedCategory}" Kategorisinde Henüz Ürün Yok
                       </h4>
                       <p className="text-xs text-slate-500">
-                        "Fatura Tara" ekranından okunan fatura kalemlerini bu kategoriye aktarabilir veya hemen manuel stok ekleyebilirsiniz.
+                        {isGunSonlariCategory(selectedCategory)
+                          ? 'Bu kategoriye ait günlük Z raporlarını ve gün sonu hasılatlarını tarih ve KDV dahil tutar olarak ekleyebilirsiniz.'
+                          : 'Bu kategoriye "Excelden Stok Giriş Çıkış" ile toplu ürün aktarabilir veya hemen manuel stok ekleyebilirsiniz.'}
                       </p>
-                      <div className="flex items-center gap-2 mt-2">
+                      <div className="flex items-center gap-2 mt-2 flex-wrap justify-center">
+                        {isGunSonlariCategory(selectedCategory) && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenGunSonuModal(selectedCategory)}
+                            className="px-4 py-2 bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-bold text-xs rounded-lg transition-all cursor-pointer shadow-sm flex items-center gap-1.5"
+                          >
+                            <Calendar className="w-4 h-4" />
+                            <span>📅 Gün Sonu Satışlarını Ekle</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1423,13 +1892,6 @@ export const MizanView: React.FC<MizanViewProps> = ({
                           className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-lg transition-colors cursor-pointer shadow-xs"
                         >
                           + Manuel Stok Girişi Yap
-                        </button>
-                        <button
-                          type="button"
-                          onClick={onSwitchToScan}
-                          className="px-3.5 py-2 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-xs rounded-lg transition-colors cursor-pointer"
-                        >
-                          Fatura Tara'ya Git ➔
                         </button>
                         {onDeleteCategory && (
                           <button
@@ -1509,17 +1971,38 @@ export const MizanView: React.FC<MizanViewProps> = ({
                                   -{formatNumber(item.toplamCikis, 2)}
                                 </td>
                                 <td className="px-2 py-2.5 text-center font-mono font-bold bg-indigo-50/30">
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-xs ${
-                                      item.kalanMiktar > 0
-                                        ? 'bg-emerald-100 text-emerald-800'
-                                        : item.kalanMiktar === 0
-                                        ? 'bg-slate-100 text-slate-600'
-                                        : 'bg-red-100 text-red-700'
-                                    }`}
-                                  >
-                                    {formatNumber(item.kalanMiktar, 2)} {item.birim}
-                                  </span>
+                                  {(() => {
+                                    const isExempt = isNegativeStockExemptCategory(item.kategori);
+                                    if (item.kalanMiktar > 0) {
+                                      return (
+                                        <span className="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800">
+                                          {formatNumber(item.kalanMiktar, 2)} {item.birim}
+                                        </span>
+                                      );
+                                    }
+                                    if (item.kalanMiktar === 0) {
+                                      return (
+                                        <span className="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-600">
+                                          0 {item.birim}
+                                        </span>
+                                      );
+                                    }
+                                    if (isExempt) {
+                                      return (
+                                        <span
+                                          className="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700 border border-slate-200"
+                                          title="Bu ürünün kategorisi (Muhtelif / Gün Sonları) eksi stok takibinden muaftır"
+                                        >
+                                          {formatNumber(item.kalanMiktar, 2)} {item.birim} <span className="text-[10px] text-slate-400 font-sans font-normal">(Muaf)</span>
+                                        </span>
+                                      );
+                                    }
+                                    return (
+                                      <span className="px-2 py-0.5 rounded text-xs bg-red-100 text-red-700">
+                                        {formatNumber(item.kalanMiktar, 2)} {item.birim}
+                                      </span>
+                                    );
+                                  })()}
                                 </td>
                                 <td className="px-2 py-2.5 text-right font-mono text-slate-700">
                                   {formatCurrency(item.ortalamaBirimFiyat)}
@@ -1536,6 +2019,17 @@ export const MizanView: React.FC<MizanViewProps> = ({
                                   {item.sonIslemTarihi || '-'}
                                 </td>
                                 <td className="px-2 py-2.5 text-center flex items-center justify-center gap-1">
+                                  {item.kalanMiktar < 0 && !isNegativeStockExemptCategory(item.kategori) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenReconcileModal(item)}
+                                      className="px-2 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-[10px] font-bold transition-all shadow-2xs flex items-center gap-1 cursor-pointer shrink-0"
+                                      title={`"${item.urunAdi}" için stok düzelt: Başka bir mevcuttaki stoktan düş ve bu eksideki stoğu kapat`}
+                                    >
+                                      <ArrowRightLeft className="w-3 h-3" />
+                                      <span>Düzelt</span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -1739,17 +2233,38 @@ export const MizanView: React.FC<MizanViewProps> = ({
                             -{formatNumber(item.toplamCikis, 2)}
                           </td>
                           <td className="px-2 py-2 text-center font-mono font-bold bg-indigo-50/30">
-                            <span
-                              className={`px-2 py-0.5 rounded text-xs ${
-                                item.kalanMiktar > 0
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : item.kalanMiktar === 0
-                                  ? 'bg-slate-100 text-slate-600'
-                                  : 'bg-red-100 text-red-700'
-                              }`}
-                            >
-                              {formatNumber(item.kalanMiktar, 2)} {item.birim}
-                            </span>
+                            {(() => {
+                              const isExempt = isNegativeStockExemptCategory(item.kategori);
+                              if (item.kalanMiktar > 0) {
+                                return (
+                                  <span className="px-2 py-0.5 rounded text-xs bg-emerald-100 text-emerald-800">
+                                    {formatNumber(item.kalanMiktar, 2)} {item.birim}
+                                  </span>
+                                );
+                              }
+                              if (item.kalanMiktar === 0) {
+                                return (
+                                  <span className="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-600">
+                                    0 {item.birim}
+                                  </span>
+                                );
+                              }
+                              if (isExempt) {
+                                return (
+                                  <span
+                                    className="px-2 py-0.5 rounded text-xs bg-slate-100 text-slate-700 border border-slate-200"
+                                    title="Bu ürünün kategorisi (Muhtelif / Gün Sonları) eksi stok takibinden muaftır"
+                                  >
+                                    {formatNumber(item.kalanMiktar, 2)} {item.birim} <span className="text-[10px] text-slate-400 font-sans font-normal">(Muaf)</span>
+                                  </span>
+                                );
+                              }
+                              return (
+                                <span className="px-2 py-0.5 rounded text-xs bg-red-100 text-red-700">
+                                  {formatNumber(item.kalanMiktar, 2)} {item.birim}
+                                </span>
+                              );
+                            })()}
                           </td>
                           <td className="px-2 py-2 text-right font-mono text-slate-700">
                             {formatCurrency(item.ortalamaBirimFiyat)}
@@ -1763,6 +2278,17 @@ export const MizanView: React.FC<MizanViewProps> = ({
                             {formatCurrency(item.toplamDeger)}
                           </td>
                           <td className="px-2 py-2 text-center flex items-center justify-center gap-1">
+                            {item.kalanMiktar < 0 && !isNegativeStockExemptCategory(item.kategori) && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenReconcileModal(item)}
+                                className="px-2 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-[10px] font-bold transition-all shadow-2xs flex items-center gap-1 cursor-pointer shrink-0"
+                                title={`"${item.urunAdi}" için stok düzelt: Başka bir mevcuttaki stoktan düş ve bu eksideki stoğu kapat`}
+                              >
+                                <ArrowRightLeft className="w-3 h-3" />
+                                <span>Düzelt</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
@@ -2244,6 +2770,10 @@ export const MizanView: React.FC<MizanViewProps> = ({
                 <p className="text-xs text-slate-300 leading-relaxed">
                   Mizandaki tüm ürün kategorileri taranmış olup, çıkış miktarı giriş miktarını aşmış ve bakiyesi negatife (<strong className="text-rose-300">eksi</strong>) düşmüş kalemler listelenmektedir. Buradan tek tıkla telafi girişi yapabilir veya hareket geçmişini inceleyebilirsiniz.
                 </p>
+                <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/20 border border-emerald-500/30 text-emerald-200 text-[11px] font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Özel Mizan Kuralı: <strong>Muhtelif</strong> ve <strong>Gün Sonları</strong> kategorilerindeki ürünler eksi stok ve açık hesaplamalarına dahil edilmez.</span>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0 w-full md:w-auto">
@@ -3125,26 +3655,32 @@ export const MizanView: React.FC<MizanViewProps> = ({
                     step="any"
                     required
                     value={manualForm.miktar}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.currentTarget.select()}
                     onChange={(e) =>
-                      setManualForm({ ...manualForm, miktar: Number(e.target.value) || 0 })
+                      setManualForm({ ...manualForm, miktar: e.target.value })
                     }
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    placeholder="Miktar yazın (Örn: 10)"
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 select-all"
                   />
-                  <p className="text-[10px] text-slate-400 mt-0.5">Eksi miktar (-10) girilebilir</p>
+                  <p className="text-[10px] text-slate-400 mt-0.5">Tıklayınca doğrudan yazabilirsiniz (Eksi miktar girilebilir)</p>
                 </div>
 
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">Birim Fiyat (KDV Hariç ₺)</label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="any"
                     value={manualForm.birimFiyat}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.currentTarget.select()}
                     onChange={(e) =>
-                      setManualForm({ ...manualForm, birimFiyat: Number(e.target.value) || 0 })
+                      setManualForm({ ...manualForm, birimFiyat: e.target.value })
                     }
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    placeholder="Fiyat yazın (Örn: 150)"
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 select-all"
                   />
-                  <p className="text-[10px] text-slate-400 mt-0.5">Eksi fiyat (-50 ₺) girilebilir</p>
+                  <p className="text-[10px] text-slate-400 mt-0.5">Tıklayınca doğrudan yazabilirsiniz (Örn: 25.50)</p>
                 </div>
               </div>
 
@@ -3293,10 +3829,12 @@ export const MizanView: React.FC<MizanViewProps> = ({
                     step="any"
                     required
                     value={editForm.kalanMiktar}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.currentTarget.select()}
                     onChange={(e) =>
                       setEditForm({ ...editForm, kalanMiktar: Number(e.target.value) || 0 })
                     }
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500 select-all"
                   />
                 </div>
 
@@ -3306,10 +3844,12 @@ export const MizanView: React.FC<MizanViewProps> = ({
                     type="number"
                     step="0.01"
                     value={editForm.ortalamaBirimFiyat}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.currentTarget.select()}
                     onChange={(e) =>
                       setEditForm({ ...editForm, ortalamaBirimFiyat: Number(e.target.value) || 0 })
                     }
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500 select-all"
                   />
                 </div>
               </div>
@@ -4018,8 +4558,10 @@ export const MizanView: React.FC<MizanViewProps> = ({
                     min="0.0001"
                     required
                     value={reconcileDeductQuantity}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.currentTarget.select()}
                     onChange={(e) => setReconcileDeductQuantity(Number(e.target.value))}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-amber-500 focus:outline-none bg-white"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-amber-500 focus:outline-none bg-white select-all"
                   />
                   <span className="text-[10px] text-slate-500 mt-0.5 block">
                     Önerilen açık miktarı: {formatNumber(Math.abs(reconcileNegativeItem.kalanMiktar), 2)}
@@ -4065,6 +4607,507 @@ export const MizanView: React.FC<MizanViewProps> = ({
           </div>
         </div>
       )}
+      {/* 📅 GÜN SONLARI KATEGORİSİNE ÖZEL GÜN SONU / Z RAPORU GİRİŞİ MODALI */}
+      {isGunSonuModalOpen && (() => {
+        const totalGross = gunSonuRows.reduce((sum, r) => sum + (Number(r.kdvDahil) || 0), 0);
+        const totalNet = gunSonuRows.reduce((sum, r) => {
+          const gross = Number(r.kdvDahil) || 0;
+          return sum + (gross > 0 ? Number((gross / (1 + r.kdvOrani / 100)).toFixed(2)) : 0);
+        }, 0);
+        const totalKdv = Number((totalGross - totalNet).toFixed(2));
+        const validRowCount = gunSonuRows.filter((r) => (Number(r.kdvDahil) || 0) > 0).length;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+            <div className="bg-white rounded-2xl max-w-4xl w-full max-h-[92vh] shadow-2xl border border-slate-200 flex flex-col overflow-hidden animate-in fade-in zoom-in-95">
+              {/* Modal Header */}
+              <div className="p-4 sm:p-5 border-b border-slate-200 bg-gradient-to-r from-emerald-50 via-teal-50 to-slate-50 flex items-start justify-between gap-3 shrink-0">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                    <Calendar className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-bold text-slate-900 text-base">
+                        Gün Sonu Satış / Z Raporu Toplu Girişi
+                      </h3>
+                      <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                        {gunSonuCategoryTarget}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5 max-w-2xl leading-relaxed">
+                      Alt alta tarih ve <strong>KDV Dahil</strong> satış miktarını yazınız. Sistem tutarları otomatik olarak <strong>KDV Hariç (Net Matrah)</strong> olarak hesaplayacak ve toplam Mizanı <strong>eksi (düşüş)</strong> olarak kaydedecektir.
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsGunSonuModalOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 rounded-lg transition-colors cursor-pointer shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Quick Actions & KDV Rates Toolbar */}
+              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleAddGunSonuRow}
+                    className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg transition-colors flex items-center gap-1 cursor-pointer shadow-2xs text-[11px]"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>+ 1 Gün Ekle</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateGunSonuDays(7)}
+                    className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-semibold rounded-lg transition-colors cursor-pointer text-[11px]"
+                    title="Son 7 günün tarihlerini alt alta otomatik açar"
+                  >
+                    + 7 Gün Aç (Haftalık)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateGunSonuDays(30)}
+                    className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-semibold rounded-lg transition-colors cursor-pointer text-[11px]"
+                    title="Son 30 günün tarihlerini alt alta otomatik açar"
+                  >
+                    + 30 Gün Aç (Aylık)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsQuickPasteOpen(!isQuickPasteOpen)}
+                    className={`px-2.5 py-1 border font-semibold rounded-lg transition-colors cursor-pointer text-[11px] ${
+                      isQuickPasteOpen
+                        ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
+                        : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    📋 Excel'den Yapıştır
+                  </button>
+                </div>
+
+                {/* Global KDV Rate Buttons */}
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 font-medium">Tümüne Uygula:</span>
+                  {[20, 10, 1, 0].map((rate) => (
+                    <button
+                      key={rate}
+                      type="button"
+                      onClick={() => handleSetAllGunSonuKdvRates(rate)}
+                      className="px-2 py-0.5 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 text-slate-700 hover:text-indigo-700 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer"
+                      title={`Tüm satırların KDV oranını %${rate} yap`}
+                    >
+                      %{rate}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Quick Paste Area (Collapsible) */}
+              {isQuickPasteOpen && (
+                <div className="p-3 bg-indigo-50/50 border-b border-indigo-100 space-y-2 shrink-0 animate-in fade-in">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-indigo-900">
+                      Excel'den veya Not Defterinden Kopyalanan Listeyi Buraya Yapıştırın:
+                    </span>
+                    <span className="text-[10px] text-indigo-600">
+                      Format: Tarih [Sekme/Virgül] KDV Dahil Tutar (Örn: 2026-11-01 15400)
+                    </span>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={quickPasteText}
+                    onChange={(e) => setQuickPasteText(e.target.value)}
+                    placeholder="2026-11-01&#9;15400.00&#10;2026-11-02&#9;18250.00&#10;2026-11-03&#9;12100.50"
+                    className="w-full p-2 bg-white border border-indigo-200 rounded-lg text-xs font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  />
+                  <div className="flex items-center gap-2 justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsQuickPasteOpen(false);
+                        setQuickPasteText('');
+                      }}
+                      className="px-3 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 rounded text-xs cursor-pointer"
+                    >
+                      Kapat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleApplyQuickPaste}
+                      className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded text-xs cursor-pointer shadow-2xs"
+                    >
+                      Tabloya Aktar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Error Banner */}
+              {gunSonuError && (
+                <div className="px-4 py-2 bg-rose-50 border-b border-rose-200 text-rose-800 text-xs font-medium flex items-center justify-between">
+                  <span>{gunSonuError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setGunSonuError(null)}
+                    className="text-rose-600 font-bold hover:underline"
+                  >
+                    Kapat
+                  </button>
+                </div>
+              )}
+
+              {/* Quick Date Entry Tip Banner */}
+              <div className="px-4 py-2 bg-emerald-50/90 border-b border-emerald-100 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1 font-bold text-emerald-800">
+                    <Calendar className="w-3.5 h-3.5 text-emerald-600" />
+                    Hızlı Tarih Yazımı:
+                  </span>
+                  <span className="text-slate-700">
+                    Tarihi el ile doğrudan yazabilirsiniz (Örn: <strong className="font-mono text-emerald-900 bg-white px-1.5 py-0.5 rounded border border-emerald-200">1506</strong> yazdığınızda otomatik <strong className="font-mono text-emerald-900 bg-white px-1.5 py-0.5 rounded border border-emerald-200">15.06.{activeYear}</strong> olur).
+                  </span>
+                </div>
+                <span className="text-[11px] text-emerald-700 font-medium hidden sm:inline">
+                  İsterseniz takvim simgesinden de seçebilirsiniz.
+                </span>
+              </div>
+
+              {/* Rows Table */}
+              <form onSubmit={handleSaveGunSonuEntries} className="flex flex-col flex-1 overflow-hidden">
+                <div className="flex-1 overflow-y-auto p-4">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-100 text-slate-700 font-bold sticky top-0 z-10 border-b border-slate-200">
+                      <tr>
+                        <th className="w-8 px-2 py-2 text-center">#</th>
+                        <th className="w-44 px-2 py-2">
+                          Tarih <span className="text-[10px] text-emerald-700 font-normal font-sans">(Örn: 1506)</span>
+                        </th>
+                        <th className="px-2 py-2 min-w-[150px]">
+                          Miktar / Hasılat (KDV DAHİL ₺) <span className="text-rose-500">*</span>
+                        </th>
+                        <th className="w-24 px-2 py-2 text-center">KDV %</th>
+                        <th className="w-32 px-2 py-2 text-right text-emerald-800">
+                          KDV Hariç Matrah (₺)
+                        </th>
+                        <th className="w-28 px-2 py-2 text-right text-amber-800">
+                          Hesaplanan KDV
+                        </th>
+                        <th className="w-32 px-2 py-2">Belge / Z No</th>
+                        <th className="w-10 px-2 py-2 text-center"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 bg-white">
+                      {gunSonuRows.map((row, idx) => {
+                        const grossNum = Number(row.kdvDahil) || 0;
+                        const netNum =
+                          grossNum > 0
+                            ? Number((grossNum / (1 + row.kdvOrani / 100)).toFixed(2))
+                            : 0;
+                        const kdvNum =
+                          grossNum > 0 ? Number((grossNum - netNum).toFixed(2)) : 0;
+
+                        return (
+                          <tr key={row.id} className="hover:bg-slate-50/80 transition-colors">
+                            <td className="px-2 py-2 text-center text-slate-400 font-mono text-[11px]">
+                              {idx + 1}
+                            </td>
+                            <td className="px-2 py-2">
+                              <div className="relative flex items-center">
+                                <input
+                                  type="text"
+                                  required
+                                  value={row.tarihInput}
+                                  placeholder={`1506 (${activeYear})`}
+                                  onFocus={(e) => e.currentTarget.select()}
+                                  onClick={(e) => e.currentTarget.select()}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    const parsed = parseSmartTurkishDate(val, activeYear);
+                                    setGunSonuRows((prev) =>
+                                      prev.map((r) =>
+                                        r.id === row.id
+                                          ? {
+                                              ...r,
+                                              tarihInput: val,
+                                              tarih: parsed.isValid ? parsed.isoDate : r.tarih,
+                                            }
+                                          : r
+                                      )
+                                    );
+                                  }}
+                                  onBlur={() => {
+                                    const parsed = parseSmartTurkishDate(row.tarihInput, activeYear);
+                                    if (parsed.isValid) {
+                                      setGunSonuRows((prev) =>
+                                        prev.map((r) =>
+                                          r.id === row.id
+                                            ? {
+                                                ...r,
+                                                tarihInput: parsed.displayDate,
+                                                tarih: parsed.isoDate,
+                                              }
+                                            : r
+                                        )
+                                      );
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      const parsed = parseSmartTurkishDate(row.tarihInput, activeYear);
+                                      if (parsed.isValid) {
+                                        setGunSonuRows((prev) =>
+                                          prev.map((r) =>
+                                            r.id === row.id
+                                              ? {
+                                                  ...r,
+                                                  tarihInput: parsed.displayDate,
+                                                  tarih: parsed.isoDate,
+                                                }
+                                              : r
+                                          )
+                                        );
+                                      }
+                                    }
+                                  }}
+                                  className="w-full pl-2.5 pr-8 py-1.5 border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none bg-white select-all shadow-2xs"
+                                  title="Tarihi serbest yazabilirsiniz. Örn: 1506 yazarsanız otomatik 15.06 olarak tamamlar."
+                                />
+                                <label
+                                  className="absolute right-1.5 p-1 text-slate-400 hover:text-emerald-600 cursor-pointer rounded"
+                                  title="Takvimden Tarih Seç"
+                                >
+                                  <Calendar className="w-3.5 h-3.5" />
+                                  <input
+                                    type="date"
+                                    tabIndex={-1}
+                                    value={row.tarih}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      if (val) {
+                                        const parsed = parseSmartTurkishDate(val, activeYear);
+                                        setGunSonuRows((prev) =>
+                                          prev.map((r) =>
+                                            r.id === row.id
+                                              ? {
+                                                  ...r,
+                                                  tarih: val,
+                                                  tarihInput: parsed.isValid ? parsed.displayDate : val,
+                                                }
+                                              : r
+                                          )
+                                        );
+                                      }
+                                    }}
+                                    className="sr-only"
+                                  />
+                                </label>
+                              </div>
+                            </td>
+                            <td className="px-2 py-2">
+                              <div className="relative">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min="0"
+                                  value={row.kdvDahil}
+                                  onFocus={(e) => e.currentTarget.select()}
+                                  onClick={(e) => e.currentTarget.select()}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setGunSonuRows((prev) =>
+                                      prev.map((r) =>
+                                        r.id === row.id ? { ...r, kdvDahil: val } : r
+                                      )
+                                    );
+                                  }}
+                                  placeholder="Örn: 15400.00"
+                                  className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none bg-white select-all"
+                                />
+                              </div>
+                            </td>
+                            <td className="px-2 py-2 text-center">
+                              <select
+                                value={row.kdvOrani}
+                                onChange={(e) => {
+                                  const rate = Number(e.target.value);
+                                  setGunSonuRows((prev) =>
+                                    prev.map((r) =>
+                                      r.id === row.id ? { ...r, kdvOrani: rate } : r
+                                    )
+                                  );
+                                }}
+                                className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-800 focus:ring-1 focus:ring-emerald-500 focus:outline-none cursor-pointer"
+                              >
+                                <option value={20}>%20</option>
+                                <option value={10}>%10</option>
+                                <option value={1}>%1</option>
+                                <option value={0}>%0</option>
+                              </select>
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono font-bold text-emerald-700 bg-emerald-50/20">
+                              {grossNum > 0 ? formatCurrency(netNum) : '-'}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono text-amber-700 bg-amber-50/20">
+                              {grossNum > 0 ? formatCurrency(kdvNum) : '-'}
+                            </td>
+                            <td className="px-2 py-2">
+                              <input
+                                type="text"
+                                value={row.belgeNo}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setGunSonuRows((prev) =>
+                                    prev.map((r) =>
+                                      r.id === row.id ? { ...r, belgeNo: val } : r
+                                    )
+                                  );
+                                }}
+                                placeholder="Z No / Fiş"
+                                className="w-full px-2 py-1.5 border border-slate-200 rounded-lg text-xs focus:ring-1 focus:ring-emerald-500 focus:outline-none bg-white"
+                              />
+                            </td>
+                            <td className="px-2 py-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveGunSonuRow(row.id)}
+                                className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                title="Bu satırı sil"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+
+                  {gunSonuRows.length === 0 && (
+                    <div className="text-center py-8 text-slate-400 text-xs">
+                      Satır bulunamadı. "+ 1 Gün Ekle" butonuna basarak satır ekleyebilirsiniz.
+                    </div>
+                  )}
+
+                  <div className="mt-3 flex justify-start">
+                    <button
+                      type="button"
+                      onClick={handleAddGunSonuRow}
+                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 font-bold rounded-lg text-xs transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>+ Yeni Satır Ekle</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Summary Bar */}
+                <div className="p-4 bg-slate-900 text-white shrink-0 border-t border-slate-800">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center sm:text-left">
+                    <div className="px-2">
+                      <div className="text-[11px] text-slate-400 font-medium">Girilen Gün Sayısı</div>
+                      <div className="text-sm font-bold font-mono text-emerald-400">
+                        {validRowCount} Gün / {gunSonuRows.length} Satır
+                      </div>
+                    </div>
+
+                    <div className="px-2 border-l border-slate-800">
+                      <div className="text-[11px] text-slate-400 font-medium">Toplam KDV Dahil Hasılat</div>
+                      <div className="text-sm font-bold font-mono text-white">
+                        {formatCurrency(totalGross)}
+                      </div>
+                    </div>
+
+                    <div className="px-2 border-l border-slate-800 bg-rose-950/40 py-1 rounded-lg">
+                      <div className="text-[11px] text-rose-300 font-medium">
+                        Mizandan Düşecek Tutar (KDV Hariç)
+                      </div>
+                      <div className="text-base font-black font-mono text-rose-400">
+                        -{formatCurrency(totalNet)}
+                      </div>
+                    </div>
+
+                    <div className="px-2 border-l border-slate-800">
+                      <div className="text-[11px] text-slate-400 font-medium">Hesaplanan KDV Tutarı</div>
+                      <div className="text-sm font-bold font-mono text-amber-300">
+                        {formatCurrency(totalKdv)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Grouping Mode Selection */}
+                  <div className="mt-3 pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-3">
+                      <span className="text-slate-400 font-medium text-[11px]">Mizan Kayıt Şekli:</span>
+                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white">
+                        <input
+                          type="radio"
+                          name="gunSonuGroupingMode"
+                          checked={gunSonuGroupingMode === 'consolidated'}
+                          onChange={() => setGunSonuGroupingMode('consolidated')}
+                          className="text-emerald-500 focus:ring-0"
+                        />
+                        <span>Tek Kalemde Birleştir (Önerilen)</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white">
+                        <input
+                          type="radio"
+                          name="gunSonuGroupingMode"
+                          checked={gunSonuGroupingMode === 'per_date'}
+                          onChange={() => setGunSonuGroupingMode('per_date')}
+                          className="text-emerald-500 focus:ring-0"
+                        />
+                        <span>Her Tarih İçin Ayrı Kalem Aç</span>
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsGunSonuModalOpen(false)}
+                        className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl cursor-pointer transition-colors"
+                      >
+                        Vazgeç
+                      </button>
+
+                      <button
+                        type="submit"
+                        disabled={validRowCount === 0}
+                        className="px-5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs rounded-xl shadow-md disabled:opacity-40 cursor-pointer flex items-center gap-2 transition-all"
+                      >
+                        <Check className="w-4 h-4" />
+                        <span>Kaydet & Mizanı Eksi Olarak Düşür (-{formatCurrency(totalNet)})</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 📊 EXCELDEN STOK GİRİŞ ÇIKIŞ RAPOR VE DÜZENLEME EKRANI */}
+      <ExcelStockReviewModal
+        isOpen={isExcelReviewModalOpen}
+        onClose={() => setIsExcelReviewModalOpen(false)}
+        title="Excelden Stok Giriş / Çıkış Rapor ve Düzenleme Ekranı"
+        sourceDescription={excelReviewSource}
+        initialItems={excelReviewItems}
+        mizanCategories={mizanCategories}
+        stockItems={stockItems}
+        activeCompany={activeCompany}
+        activeYear={activeYear}
+        onAddCategory={onAddCategory}
+        onConfirm={handleCommitExcelReview}
+      />
     </div>
   );
 };

@@ -1,0 +1,490 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny Catch-All)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Hardened Primitives
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isParentWorkspaceOwner(userId) {
+      return isOwner(userId)
+        && get(/databases/$(database)/documents/users/$(userId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isParentWorkspaceOwnerAfter(userId) {
+      return isOwner(userId)
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.ownerUid == request.auth.uid;
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Standalone Helpers - No existing()/diff() inside!)
+    // =========================================================================
+    function isValidUserWorkspace(data, userId) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'email',
+          'companies',
+          'activeCompany',
+          'years',
+          'activeYear',
+          'mizanCategories',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'email',
+          'displayName',
+          'companies',
+          'activeCompany',
+          'years',
+          'activeYear',
+          'mizanCategories',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 150))
+        && data.companies is list && data.companies.size() >= 1 && data.companies.size() <= 50
+        && data.companies[0] is string && data.companies[0].size() >= 1 && data.companies[0].size() <= 120
+        && data.activeCompany is string && data.activeCompany.size() >= 1 && data.activeCompany.size() <= 120
+        && data.years is list && data.years.size() >= 1 && data.years.size() <= 50
+        && data.years[0] is number && data.years[0] >= 2000 && data.years[0] <= 2100
+        && data.activeYear is number && data.activeYear >= 2000 && data.activeYear <= 2100
+        && data.mizanCategories is list && data.mizanCategories.size() >= 1 && data.mizanCategories.size() <= 200
+        && data.mizanCategories[0] is string && data.mizanCategories[0].size() >= 1 && data.mizanCategories[0].size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStockItem(data, itemId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'companyName',
+          'year',
+          'urunAdi',
+          'kategori',
+          'birim',
+          'toplamGiris',
+          'toplamCikis',
+          'kalanMiktar',
+          'ortalamaBirimFiyat',
+          'kdvOrani',
+          'toplamDeger',
+          'toplamKdvTutari',
+          'toplamKdvDahilDeger',
+          'sonIslemTarihi',
+          'hareketSayisi',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'companyName',
+          'year',
+          'urunAdi',
+          'kategori',
+          'birim',
+          'toplamGiris',
+          'toplamCikis',
+          'kalanMiktar',
+          'ortalamaBirimFiyat',
+          'kdvOrani',
+          'toplamDeger',
+          'toplamKdvTutari',
+          'toplamKdvDahilDeger',
+          'sonIslemTarihi',
+          'hareketSayisi',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == itemId
+        && isValidId(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.year is number && data.year >= 2000 && data.year <= 2100
+        && data.urunAdi is string && data.urunAdi.size() >= 1 && data.urunAdi.size() <= 250
+        && data.kategori is string && data.kategori.size() >= 1 && data.kategori.size() <= 120
+        && data.birim is string && data.birim.size() >= 1 && data.birim.size() <= 40
+        && data.toplamGiris is number
+        && data.toplamCikis is number
+        && data.kalanMiktar is number
+        && data.ortalamaBirimFiyat is number
+        && data.kdvOrani is number && data.kdvOrani >= 0 && data.kdvOrani <= 100
+        && data.toplamDeger is number
+        && data.toplamKdvTutari is number
+        && data.toplamKdvDahilDeger is number
+        && data.sonIslemTarihi is string && data.sonIslemTarihi.size() >= 1 && data.sonIslemTarihi.size() <= 32
+        && data.hareketSayisi is number && data.hareketSayisi >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMovement(data, movementId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'companyName',
+          'year',
+          'tarih',
+          'islemTipi',
+          'urunAdi',
+          'kategori',
+          'miktar',
+          'birim',
+          'birimFiyat',
+          'kdvOrani',
+          'kdvTutari',
+          'toplamTutar',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'companyName',
+          'year',
+          'tarih',
+          'islemTipi',
+          'urunAdi',
+          'kategori',
+          'miktar',
+          'birim',
+          'birimFiyat',
+          'kdvOrani',
+          'kdvTutari',
+          'toplamTutar',
+          'faturaNo',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == movementId
+        && isValidId(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+        && data.year is number && data.year >= 2000 && data.year <= 2100
+        && data.tarih is string && data.tarih.size() >= 1 && data.tarih.size() <= 32
+        && data.islemTipi in ['giris', 'cikis']
+        && data.urunAdi is string && data.urunAdi.size() >= 1 && data.urunAdi.size() <= 250
+        && data.kategori is string && data.kategori.size() >= 1 && data.kategori.size() <= 120
+        && data.miktar is number
+        && data.birim is string && data.birim.size() >= 1 && data.birim.size() <= 40
+        && data.birimFiyat is number
+        && data.kdvOrani is number && data.kdvOrani >= 0 && data.kdvOrani <= 100
+        && data.kdvTutari is number
+        && data.toplamTutar is number
+        && (!('faturaNo' in data) || (data.faturaNo is string && data.faturaNo.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIssuedInvoiceMetadata(meta) {
+      return meta is map
+        && meta.keys().hasAll([
+          'faturaNo',
+          'faturaTarihi',
+          'saticiUnvan',
+          'saticiVknTckn',
+          'aliciUnvan',
+          'paraBirimi',
+          'malHizmetToplamTutari',
+          'toplamKdv',
+          'odenecekTutar'
+        ])
+        && meta.keys().hasOnly([
+          'faturaNo',
+          'faturaTarihi',
+          'duzenlemeSaati',
+          'faturaTipi',
+          'ettn',
+          'saticiUnvan',
+          'saticiVknTckn',
+          'saticiAdres',
+          'saticiVergiDairesi',
+          'aliciUnvan',
+          'aliciVknTckn',
+          'aliciAdres',
+          'paraBirimi',
+          'odemeSekli',
+          'malHizmetToplamTutari',
+          'toplamIskonto',
+          'toplamKdv',
+          'odenecekTutar',
+          'notlar'
+        ])
+        && meta.faturaNo is string && meta.faturaNo.size() <= 80
+        && meta.faturaTarihi is string && meta.faturaTarihi.size() <= 32
+        && (!('duzenlemeSaati' in meta) || (meta.duzenlemeSaati is string && meta.duzenlemeSaati.size() <= 20))
+        && (!('faturaTipi' in meta) || (meta.faturaTipi is string && meta.faturaTipi.size() <= 40))
+        && (!('ettn' in meta) || (meta.ettn is string && meta.ettn.size() <= 80))
+        && meta.saticiUnvan is string && meta.saticiUnvan.size() <= 200
+        && meta.saticiVknTckn is string && meta.saticiVknTckn.size() <= 40
+        && (!('saticiAdres' in meta) || (meta.saticiAdres is string && meta.saticiAdres.size() <= 300))
+        && (!('saticiVergiDairesi' in meta) || (meta.saticiVergiDairesi is string && meta.saticiVergiDairesi.size() <= 120))
+        && meta.aliciUnvan is string && meta.aliciUnvan.size() <= 200
+        && (!('aliciVknTckn' in meta) || (meta.aliciVknTckn is string && meta.aliciVknTckn.size() <= 40))
+        && (!('aliciAdres' in meta) || (meta.aliciAdres is string && meta.aliciAdres.size() <= 300))
+        && meta.paraBirimi is string && meta.paraBirimi.size() <= 12
+        && (!('odemeSekli' in meta) || (meta.odemeSekli is string && meta.odemeSekli.size() <= 80))
+        && meta.malHizmetToplamTutari is number
+        && (!('toplamIskonto' in meta) || meta.toplamIskonto is number)
+        && meta.toplamKdv is number
+        && meta.odenecekTutar is number
+        && (!('notlar' in meta) || (meta.notlar is string && meta.notlar.size() <= 500));
+    }
+
+    function isValidIssuedInvoice(data, invoiceId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'fileName',
+          'fileSize',
+          'fileType',
+          'uploadDate',
+          'status',
+          'metadata',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'fileName',
+          'fileSize',
+          'fileType',
+          'uploadDate',
+          'status',
+          'metadata',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == invoiceId
+        && isValidId(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 250
+        && data.fileSize is number && data.fileSize >= 0
+        && data.fileType is string && data.fileType.size() <= 80
+        && data.uploadDate is string && data.uploadDate.size() >= 1 && data.uploadDate.size() <= 40
+        && data.status in ['idle', 'processing', 'success', 'error']
+        && isValidIssuedInvoiceMetadata(data.metadata)
+        && data.items is list && data.items.size() <= 200
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // User Workspace Root Document (Contains PII: email, displayName)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email',
+          'displayName',
+          'companies',
+          'activeCompany',
+          'years',
+          'activeYear',
+          'mizanCategories',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+
+      // -----------------------------------------------------------------------
+      // Subcollection: stockItems
+      // -----------------------------------------------------------------------
+      match /stockItems/{itemId} {
+        allow get: if isValidId(userId) && isValidId(itemId) && isParentWorkspaceOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidStockItem(incoming(), itemId, userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentWorkspaceOwnerAfter(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidStockItem(incoming(), itemId, userId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName',
+            'year',
+            'urunAdi',
+            'kategori',
+            'birim',
+            'toplamGiris',
+            'toplamCikis',
+            'kalanMiktar',
+            'ortalamaBirimFiyat',
+            'kdvOrani',
+            'toplamDeger',
+            'toplamKdvTutari',
+            'toplamKdvDahilDeger',
+            'sonIslemTarihi',
+            'hareketSayisi',
+            'updatedAt'
+          ])
+          && isParentWorkspaceOwner(userId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isParentWorkspaceOwner(userId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: movements
+      // -----------------------------------------------------------------------
+      match /movements/{movementId} {
+        allow get: if isValidId(userId) && isValidId(movementId) && isParentWorkspaceOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(movementId)
+          && isValidMovement(incoming(), movementId, userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentWorkspaceOwnerAfter(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(movementId)
+          && isValidMovement(incoming(), movementId, userId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName',
+            'year',
+            'tarih',
+            'islemTipi',
+            'urunAdi',
+            'kategori',
+            'miktar',
+            'birim',
+            'birimFiyat',
+            'kdvOrani',
+            'kdvTutari',
+            'toplamTutar',
+            'faturaNo',
+            'updatedAt'
+          ])
+          && isParentWorkspaceOwner(userId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(movementId)
+          && isParentWorkspaceOwner(userId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: issuedInvoices
+      // -----------------------------------------------------------------------
+      match /issuedInvoices/{invoiceId} {
+        allow get: if isValidId(userId) && isValidId(invoiceId) && isParentWorkspaceOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isValidIssuedInvoice(incoming(), invoiceId, userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentWorkspaceOwnerAfter(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isValidIssuedInvoice(incoming(), invoiceId, userId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fileName',
+            'fileSize',
+            'fileType',
+            'uploadDate',
+            'status',
+            'metadata',
+            'items',
+            'updatedAt'
+          ])
+          && isParentWorkspaceOwner(userId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(invoiceId)
+          && isParentWorkspaceOwner(userId);
+      }
+    }
+  }
+}

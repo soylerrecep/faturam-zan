@@ -137,3 +137,34 @@ export function inferCategoryForProduct(
   return availableCategories[0] || 'Genel Gider';
 }
 
+/**
+ * Excel Stok Giriş/Çıkış Kategori Çözümleme Kuralı:
+ * 1. Excel'de kategori ismi yazıldıysa -> o kategoriye yerleştir
+ * 2. Excel'de kategori yazılmadıysa:
+ *    a) Mizanda o stok varsa -> Mizan'daki o stoğun kategorisine yerleştir
+ *    b) Mizanda o stok yoksa -> 'Kategori Giriniz' yaz
+ */
+export function resolveExcelCategory(
+  rawCategoryFromExcel: any,
+  productName: string,
+  stockItems: MizanStockItem[] = []
+): string {
+  // 1. Excel'de kategori yazılmış mı?
+  if (
+    rawCategoryFromExcel !== undefined &&
+    rawCategoryFromExcel !== null &&
+    String(rawCategoryFromExcel).trim() !== ''
+  ) {
+    return String(rawCategoryFromExcel).trim();
+  }
+
+  // 2. Excel'de yazılmadıysa: Mizanda o stok var mı?
+  const match = findMizanStockMatch(productName, stockItems);
+  if (match && match.kategori && match.kategori.trim() !== '') {
+    return match.kategori.trim();
+  }
+
+  // 3. Mizanda da stok yoksa: 'Kategori Giriniz'
+  return 'Kategori Giriniz';
+}
+

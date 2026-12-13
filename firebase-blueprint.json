@@ -1,0 +1,412 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Authenticated user's private Mizan workspace settings, companies, fiscal years, and categories.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the workspace owner."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 320,
+          "description": "Verified Google account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 150,
+          "description": "Google account display name."
+        },
+        "companies": {
+          "type": "array",
+          "description": "Bounded list of company names (1 to 50 entries)."
+        },
+        "activeCompany": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Currently selected active company name."
+        },
+        "years": {
+          "type": "array",
+          "description": "Bounded list of fiscal years (1 to 50 entries)."
+        },
+        "activeYear": {
+          "type": "number",
+          "description": "Currently selected fiscal year (2000-2100)."
+        },
+        "mizanCategories": {
+          "type": "array",
+          "description": "Bounded list of Mizan stock categories (1 to 200 entries)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "email",
+        "companies",
+        "activeCompany",
+        "years",
+        "activeYear",
+        "mizanCategories",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MizanStockItem": {
+      "title": "MizanStockItem",
+      "description": "Aggregated Mizan stock item belonging to a user's company and fiscal year.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique document ID."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Company name."
+        },
+        "year": {
+          "type": "number",
+          "description": "Fiscal year (2000-2100)."
+        },
+        "urunAdi": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250,
+          "description": "Product or stock name."
+        },
+        "kategori": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Mizan category name."
+        },
+        "birim": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Unit of measurement."
+        },
+        "toplamGiris": {
+          "type": "number",
+          "description": "Total incoming stock quantity."
+        },
+        "toplamCikis": {
+          "type": "number",
+          "description": "Total outgoing stock quantity."
+        },
+        "kalanMiktar": {
+          "type": "number",
+          "description": "Net remaining stock quantity."
+        },
+        "ortalamaBirimFiyat": {
+          "type": "number",
+          "description": "Weighted average unit price excluding VAT."
+        },
+        "kdvOrani": {
+          "type": "number",
+          "description": "VAT rate percentage (0-100)."
+        },
+        "toplamDeger": {
+          "type": "number",
+          "description": "Total net value excluding VAT."
+        },
+        "toplamKdvTutari": {
+          "type": "number",
+          "description": "Total VAT amount."
+        },
+        "toplamKdvDahilDeger": {
+          "type": "number",
+          "description": "Total gross value including VAT."
+        },
+        "sonIslemTarihi": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Last transaction date string."
+        },
+        "hareketSayisi": {
+          "type": "number",
+          "description": "Number of movements recorded for this stock item."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "companyName",
+        "year",
+        "urunAdi",
+        "kategori",
+        "birim",
+        "toplamGiris",
+        "toplamCikis",
+        "kalanMiktar",
+        "ortalamaBirimFiyat",
+        "kdvOrani",
+        "toplamDeger",
+        "toplamKdvTutari",
+        "toplamKdvDahilDeger",
+        "sonIslemTarihi",
+        "hareketSayisi",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MizanMovement": {
+      "title": "MizanMovement",
+      "description": "Individual stock inflow or outflow movement entry in Mizan.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique movement document ID."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Company name."
+        },
+        "year": {
+          "type": "number",
+          "description": "Fiscal year (2000-2100)."
+        },
+        "tarih": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Movement date."
+        },
+        "islemTipi": {
+          "type": "string",
+          "enum": ["giris", "cikis"],
+          "description": "Movement direction."
+        },
+        "urunAdi": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250,
+          "description": "Product name."
+        },
+        "kategori": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Mizan category name."
+        },
+        "miktar": {
+          "type": "number",
+          "description": "Movement quantity."
+        },
+        "birim": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Unit of measurement."
+        },
+        "birimFiyat": {
+          "type": "number",
+          "description": "Unit price excluding VAT."
+        },
+        "kdvOrani": {
+          "type": "number",
+          "description": "VAT rate percentage (0-100)."
+        },
+        "kdvTutari": {
+          "type": "number",
+          "description": "VAT amount."
+        },
+        "toplamTutar": {
+          "type": "number",
+          "description": "Total net amount."
+        },
+        "faturaNo": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Reference invoice or Z-report number."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "companyName",
+        "year",
+        "tarih",
+        "islemTipi",
+        "urunAdi",
+        "kategori",
+        "miktar",
+        "birim",
+        "birimFiyat",
+        "kdvOrani",
+        "kdvTutari",
+        "toplamTutar",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "IssuedInvoiceRecord": {
+      "title": "IssuedInvoiceRecord",
+      "description": "Sales invoice metadata issued from Mizan stock without binary file blobs.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique invoice document ID."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250,
+          "description": "Invoice label or filename."
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "Byte size metadata."
+        },
+        "fileType": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Document MIME type."
+        },
+        "uploadDate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Creation date string."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "processing", "success", "error"],
+          "description": "Invoice status."
+        },
+        "metadata": {
+          "type": "object",
+          "description": "Structured invoice header metadata map."
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded list of invoice line items (up to 200 items)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "fileName",
+        "fileSize",
+        "fileType",
+        "uploadDate",
+        "status",
+        "metadata",
+        "items",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserWorkspace"
+      },
+      "description": "Private user workspace document containing companies, years, categories, and user PII (email/displayName)."
+    },
+    "/users/{userId}/stockItems/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/MizanStockItem"
+      },
+      "description": "Subcollection of Mizan stock items owned by the authenticated user."
+    },
+    "/users/{userId}/movements/{movementId}": {
+      "schema": {
+        "$ref": "#/entities/MizanMovement"
+      },
+      "description": "Subcollection of Mizan stock inflow/outflow movements owned by the authenticated user."
+    },
+    "/users/{userId}/issuedInvoices/{invoiceId}": {
+      "schema": {
+        "$ref": "#/entities/IssuedInvoiceRecord"
+      },
+      "description": "Subcollection of sales invoices issued from Mizan owned by the authenticated user."
+    }
+  }
+}

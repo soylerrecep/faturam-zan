@@ -104,6 +104,44 @@ export function turkishIncludes(source: string | null | undefined, search: strin
 }
 
 /**
+ * Mizan kuralı: "Muhtelif" ve "Gün Sonları" kategorisindeki ürünler
+ * eksiye düşse dahi eksi stok takibine, uyarılara ve açık listelerine dahil edilmez.
+ */
+export function isNegativeStockExemptCategory(categoryName: string | null | undefined): boolean {
+  if (!categoryName) return false;
+  const lower = toTurkishLower(categoryName).trim();
+
+  // Muhtelif kontrolü (muhtelif, muhtelifler, muhtelif satış, muhtelif gider vb.)
+  if (lower.includes('muhtelif')) return true;
+
+  // Gün sonu / gün sonları kontrolü (gün sonu, gün sonları, gun sonu, gun sonlari, günsonu vb.)
+  if (
+    lower.includes('gün son') ||
+    lower.includes('gun son') ||
+    lower.includes('günson') ||
+    lower.includes('gunson')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Belirtilen kategori adının "Gün Sonları" (veya Gün Sonu, Z Raporu vb.) olup olmadığını kontrol eder.
+ */
+export function isGunSonlariCategory(categoryName: string | null | undefined): boolean {
+  if (!categoryName) return false;
+  const lower = toTurkishLower(categoryName).trim();
+  return (
+    lower.includes('gün son') ||
+    lower.includes('gun son') ||
+    lower.includes('günson') ||
+    lower.includes('gunson')
+  );
+}
+
+/**
  * Mojibake mapping table for common encoding corruption issues:
  * - UTF-8 decoded as Windows-1252 / ISO-8859-1
  * - Windows-1254 (Turkish ANSI) decoded as Windows-1252 / ISO-8859-1

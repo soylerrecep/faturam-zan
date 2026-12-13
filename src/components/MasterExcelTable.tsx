@@ -21,8 +21,10 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  UploadCloud,
 } from 'lucide-react';
-import { MasterExcelRow } from '../types';
+import * as XLSX from 'xlsx';
+import { MasterExcelRow, MizanStockItem } from '../types';
 import {
   exportMasterExcelFile,
   exportMasterExcelRowsToCSV,
@@ -31,6 +33,8 @@ import {
   formatNumber,
 } from '../lib/excelExport';
 import { turkishIncludes } from '../lib/turkishUtils';
+import { resolveExcelCategory } from '../lib/categoryInferrer';
+import { ExcelStockReviewModal, ExcelStockReviewItem } from './ExcelStockReviewModal';
 
 interface MasterExcelTableProps {
   rows: MasterExcelRow[];
@@ -42,6 +46,10 @@ interface MasterExcelTableProps {
   onAddToMizan: (rows: MasterExcelRow[]) => void;
   onDeductFromMizan: (rows: MasterExcelRow[]) => void;
   mizanCategories?: string[];
+  stockItems?: MizanStockItem[];
+  activeCompany?: string;
+  activeYear?: number;
+  onAddCategory?: (categoryName: string) => void;
 }
 
 export const MasterExcelTable: React.FC<MasterExcelTableProps> = ({
@@ -54,6 +62,10 @@ export const MasterExcelTable: React.FC<MasterExcelTableProps> = ({
   onAddToMizan,
   onDeductFromMizan,
   mizanCategories = [],
+  stockItems = [],
+  activeCompany = 'Aktif Şirket',
+  activeYear = 2026,
+  onAddCategory,
 }) => {
   const [copied, setCopied] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
@@ -61,6 +73,153 @@ export const MasterExcelTable: React.FC<MasterExcelTableProps> = ({
   const [selectedRowIds, setSelectedRowIds] = useState<string[]>([]);
   const [pageSize, setPageSize] = useState<number>(100);
   const [currentPage, setCurrentPage] = useState<number>(1);
+
+  // 📊 Excel Stok Giriş / Çıkış Rapor ve Düzenleme Ekranı Durumları
+  const [isReviewModalOpen, setIsReviewModalOpen] = useState(false);
+  const [reviewModalItems, setReviewModalItems] = useState<ExcelStockReviewItem[]>([]);
+  const [reviewModalTitle, setReviewModalTitle] = useState('Mizana Stok Girişi (+) Rapor ve Düzenleme');
+  const [reviewModalSource, setReviewModalSource] = useState('Excel Tablosundan Aktarım');
+
+  const handleOpenReviewForGiris = () => {
+    if (rows.length === 0) return;
+    const reviewItems: ExcelStockReviewItem[] = rows.map((r, idx) => ({
+      id: r.id || `row-giris-${idx}`,
+      islemTipi: 'giris',
+      urunAdi: r.urunAdi,
+      miktar: Number(r.miktar) || 0,
+      birim: r.birim || 'Adet',
+      fiyat: Number(r.fiyat) || 0,
+      kdvOrani: r.kdvOrani !== undefined ? Number(r.kdvOrani) : 20,
+      kategori: r.kategori || 'Genel Gider',
+      sourceInvoiceNo: r.sourceInvoiceNo,
+    }));
+    setReviewModalItems(reviewItems);
+    setReviewModalTitle('Mizana Stok Girişi (+) Rapor ve Düzenleme');
+    setReviewModalSource(`Excel Tablosundaki ${rows.length} Kalem Ürün`);
+    setIsReviewModalOpen(true);
+  };
+
+  const handleOpenReviewForCikis = () => {
+    if (rows.length === 0) return;
+    const reviewItems: ExcelStockReviewItem[] = rows.map((r, idx) => ({
+      id: r.id || `row-cikis-${idx}`,
+      islemTipi: 'cikis',
+      urunAdi: r.urunAdi,
+      miktar: Number(r.miktar) || 0,
+      birim: r.birim || 'Adet',
+      fiyat: Number(r.fiyat) || 0,
+      kdvOrani: r.kdvOrani !== undefined ? Number(r.kdvOrani) : 20,
+      kategori: r.kategori || 'Genel Gider',
+      sourceInvoiceNo: r.sourceInvoiceNo,
+    }));
+    setReviewModalItems(reviewItems);
+    setReviewModalTitle('Mizandan Stok Çıkışı (-) Rapor ve Düzenleme');
+    setReviewModalSource(`Excel Tablosundaki ${rows.length} Kalem Ürün`);
+    setIsReviewModalOpen(true);
+  };
+
+  const handleImportExcelDirect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      try {
+        const bstr = evt.target?.result;
+        const wb = XLSX.read(bstr, { type: 'binary' });
+        const wsname = wb.SheetNames[0];
+        const ws = wb.Sheets[wsname];
+        const data = XLSX.utils.sheet_to_json<any>(ws);
+
+        if (!data || data.length === 0) {
+          alert('Excel dosyasında veri bulunamadı.');
+          return;
+        }
+
+        const parseExcelNum = (val: any, defaultVal: number): number => {
+          if (val === undefined || val === null || val === '') return defaultVal;
+          if (typeof val === 'number') return isNaN(val) ? defaultVal : val;
+          const str = String(val).trim().replace(',', '.').replace('%', '');
+          const num = parseFloat(str);
+          return isNaN(num) ? defaultVal : num;
+        };
+
+        const parsedItems: ExcelStockReviewItem[] = [];
+
+        data.forEach((row, idx) => {
+          const rawCat =
+            row['Kategori'] ??
+            row['kategori'] ??
+            row['KATEGORİ'] ??
+            row['Kategori Adı'] ??
+            row['kategoriAdi'] ??
+            row['KATEGORİ ADI'];
+          const urunAdi = row['Ürün Adı'] || row['urunAdi'] || row['Ürün/Hizmet Adı'] || `Ürün ${idx + 1}`;
+
+          // Kullanıcı Kuralı: Excel'de yazıldıysa o kategori; yazılmadıysa Mizan'da o stok varsa o kategori; yoksa 'Kategori Giriniz'
+          const kategoriStr = resolveExcelCategory(rawCat, String(urunAdi), stockItems);
+
+          const miktar = parseExcelNum(
+            row['Miktar'] ?? row['miktar'] ?? row['MİKTAR'] ?? row['Miktar (B)'],
+            1
+          );
+          const birim = row['Birim'] || row['birim'] || 'Adet';
+          const fiyat = parseExcelNum(
+            row['Fiyat'] ?? row['fiyat'] ?? row['FİYAT'] ?? row['Birim Fiyat'] ?? row['Fiyat (D)'] ?? row['Ortalama Fiyat (₺)'],
+            0
+          );
+          const kdvOrani = parseExcelNum(
+            row['KDV Oranı (%)'] ?? row['KDV Oranı'] ?? row['kdvOrani'] ?? row['KDV %'] ?? row['KDV'] ?? row['Kdv'],
+            20
+          );
+          const islemTipiStr = String(row['İşlem Tipi (Giriş/Çıkış)'] || row['islemTipi'] || row['İşlem Tipi'] || 'Giriş').toLowerCase();
+          const islemTipi: 'giris' | 'cikis' =
+            islemTipiStr.includes('çıkış') || islemTipiStr.includes('cikis') || islemTipiStr.includes('çikis')
+              ? 'cikis'
+              : 'giris';
+
+          parsedItems.push({
+            id: `direct-import-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
+            urunAdi: String(urunAdi),
+            miktar,
+            birim: String(birim),
+            fiyat,
+            kdvOrani,
+            kategori: kategoriStr,
+            islemTipi,
+            belgeNo: String(row['Belge No'] || row['Fatura No'] || row['Z No'] || file.name),
+            sourceInvoiceNo: file.name,
+          });
+        });
+
+        if (parsedItems.length > 0) {
+          setReviewModalItems(parsedItems);
+          setReviewModalTitle('Excel Dosyası Stok Giriş / Çıkış Rapor ve Düzenleme');
+          setReviewModalSource(`Dosya: ${file.name}`);
+          setIsReviewModalOpen(true);
+        } else {
+          alert('Excel dosyasında okunabilir ürün kalemi bulunamadı.');
+        }
+      } catch (err) {
+        console.error(err);
+        alert('Excel dosyası okunurken hata oluştu.');
+      }
+    };
+    reader.readAsBinaryString(file);
+    e.target.value = '';
+  };
+
+  const handleCommitReview = (
+    approvedGirisRows: MasterExcelRow[],
+    approvedCikisRows: MasterExcelRow[]
+  ) => {
+    if (approvedGirisRows.length > 0) {
+      onAddToMizan(approvedGirisRows);
+    }
+    if (approvedCikisRows.length > 0) {
+      onDeductFromMizan(approvedCikisRows);
+    }
+  };
 
   const filteredRows = useMemo(() => {
     return rows.filter((r) => {
@@ -254,6 +413,20 @@ export const MasterExcelTable: React.FC<MasterExcelTableProps> = ({
               <span>Seçilenleri Sil ({selectedRowIds.length})</span>
             </button>
           )}
+
+          <label
+            className="px-2.5 py-1 bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-800 font-semibold rounded-md flex items-center gap-1 text-xs transition-colors cursor-pointer shadow-2xs"
+            title="Excel dosyasından doğrudan stok listesi yükle ve incele"
+          >
+            <UploadCloud className="w-3.5 h-3.5 text-emerald-600" />
+            <span>Excelden Stok Giriş Çıkış</span>
+            <input
+              type="file"
+              accept=".xlsx, .xls, .csv"
+              onChange={handleImportExcelDirect}
+              className="hidden"
+            />
+          </label>
 
           <button
             type="button"
@@ -619,10 +792,10 @@ export const MasterExcelTable: React.FC<MasterExcelTableProps> = ({
           <button
             type="button"
             id="btn-mizana-stok-ekle"
-            onClick={() => onAddToMizan(rows)}
+            onClick={handleOpenReviewForGiris}
             disabled={rows.length === 0}
             className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer group"
-            title="Sağdaki Excel tablosundaki ürünleri Mizana Giriş (Stok Ekle) olarak kaydet"
+            title="Sağdaki Excel tablosundaki ürünleri inceleyip Mizana Giriş (Stok Ekle) olarak kaydet"
           >
             <PackagePlus className="w-4 h-4 text-emerald-200 group-hover:scale-110 transition-transform" />
             <span>Mizana Stok Ekle (+)</span>
@@ -632,10 +805,10 @@ export const MasterExcelTable: React.FC<MasterExcelTableProps> = ({
           <button
             type="button"
             id="btn-mizana-stok-dusur"
-            onClick={() => onDeductFromMizan(rows)}
+            onClick={handleOpenReviewForCikis}
             disabled={rows.length === 0}
             className="py-2.5 px-3 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-lg shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer group"
-            title="Sağdaki Excel tablosundaki ürünleri Mizandan Çıkış (Stok Düşür) olarak kaydet"
+            title="Sağdaki Excel tablosundaki ürünleri inceleyip Mizandan Çıkış (Stok Düşür) olarak kaydet"
           >
             <PackageMinus className="w-4 h-4 text-amber-200 group-hover:scale-110 transition-transform" />
             <span>Mizana Stok Düşür (-)</span>
@@ -656,6 +829,21 @@ export const MasterExcelTable: React.FC<MasterExcelTableProps> = ({
           <span className="text-slate-400 font-mono">A:Ürün B:Miktar C:Birim D:Fiyat E:KDV F:Kategori</span>
         </div>
       </div>
+
+      {/* 📊 EXCELDEN STOK GİRİŞ ÇIKIŞ RAPOR VE DÜZENLEME EKRANI */}
+      <ExcelStockReviewModal
+        isOpen={isReviewModalOpen}
+        onClose={() => setIsReviewModalOpen(false)}
+        title={reviewModalTitle}
+        sourceDescription={reviewModalSource}
+        initialItems={reviewModalItems}
+        mizanCategories={mizanCategories}
+        stockItems={stockItems}
+        activeCompany={activeCompany}
+        activeYear={activeYear}
+        onAddCategory={onAddCategory}
+        onConfirm={handleCommitReview}
+      />
     </div>
   );
 };

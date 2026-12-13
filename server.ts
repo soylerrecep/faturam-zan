@@ -7,7 +7,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 dotenv.config();
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Set payload limit to 50MB to handle large PDF / scanned invoice files
 app.use(express.json({ limit: '50mb' }));
@@ -357,9 +357,31 @@ Sana verilen PDF veya görsel fatura belgesini inceleyip:
   } catch (error: any) {
     console.error('Invoice parsing final error:', error);
     let errorMessage = error?.message || 'Fatura analiz edilirken bir hata meydana geldi.';
+    const errString = typeof error === 'object' ? JSON.stringify(error) : String(error);
 
-    if (errorMessage.includes('503') || errorMessage.includes('UNAVAILABLE') || errorMessage.includes('high demand')) {
-      errorMessage = 'Yapay zeka modelleri geçici yoğunluk yaşıyor. Lütfen birkaç saniye sonra tekrar deneyin.';
+    if (
+      errorMessage.includes('402') ||
+      errString.includes('402') ||
+      errorMessage.toLowerCase().includes('payment required') ||
+      errString.toLowerCase().includes('payment required')
+    ) {
+      errorMessage =
+        'Gemini API anahtarınızın kotası dolmuş veya bağlı olduğu Google Cloud projesinde faturalandırma (Billing) limiti aşılmış (Hata: 402 Payment Required). Lütfen aistudio.google.com veya Google Cloud konsolundan API anahtarınızın kotalarını / faturalandırma durumunu kontrol ediniz.';
+    } else if (
+      errorMessage.includes('429') ||
+      errString.includes('429') ||
+      errorMessage.includes('RESOURCE_EXHAUSTED') ||
+      errString.includes('RESOURCE_EXHAUSTED')
+    ) {
+      errorMessage =
+        'Gemini API istek sınırı (Rate Limit / Quota) aşıldı. Lütfen 30 saniye sonra tekrar deneyiniz.';
+    } else if (
+      errorMessage.includes('503') ||
+      errorMessage.includes('UNAVAILABLE') ||
+      errorMessage.includes('high demand')
+    ) {
+      errorMessage =
+        'Yapay zeka modelleri geçici yoğunluk yaşıyor. Lütfen birkaç saniye sonra tekrar deneyin.';
     }
 
     return res.status(500).json({

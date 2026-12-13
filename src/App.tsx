@@ -1,46 +1,23 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
-  FileSpreadsheet,
-  FileText,
-  UploadCloud,
-  Plus,
-  Trash2,
-  Download,
-  Copy,
-  Layers,
-  Sparkles,
-  Receipt,
-  Info,
   CheckCircle2,
-  Database,
-  ArrowRight,
-  ShieldCheck,
-  Zap,
+  Cloud,
+  DownloadCloud,
+  UploadCloud,
+  AlertTriangle,
 } from 'lucide-react';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   ProcessedInvoice,
-  InvoiceItem,
-  InvoiceMetadata,
   MasterExcelRow,
-  AppMainSection,
   MizanStockItem,
   MizanMovement,
   INITIAL_MIZAN_CATEGORIES,
 } from './types';
-import { Header } from './components/Header';
-import { FileUploadArea } from './components/FileUploadArea';
-import { InvoiceQueuePanel } from './components/InvoiceQueuePanel';
-import { InvoiceMiddleEditor } from './components/InvoiceMiddleEditor';
-import { MasterExcelTable } from './components/MasterExcelTable';
+import { Header, CloudSyncStatus } from './components/Header';
 import { MizanView } from './components/MizanView';
-import { InvoiceDocumentViewer } from './components/InvoiceDocumentViewer';
-import { DuplicateInvoiceModal, DuplicateMatch } from './components/DuplicateInvoiceModal';
-import { saveInvoiceDocument } from './lib/documentStorage';
-import { SAMPLE_INVOICES } from './lib/sampleInvoices';
-import {
-  exportMasterExcelFile,
-  copyMasterExcelRowsToClipboard,
-} from './lib/excelExport';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { formatCurrency } from './lib/excelExport';
 import {
   calculateWeightedAverageCost,
   calculateMizanItemValues,
@@ -54,6 +31,17 @@ import {
   deepSanitizeTurkish,
   fixTurkishMojibake,
 } from './lib/turkishUtils';
+import { auth } from './lib/firebase';
+import {
+  CloudSnapshotMeta,
+  CloudWorkspacePayload,
+  createEmptyCloudMeta,
+  fetchUserCloudState,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeToUserCloudState,
+  syncWorkspaceDiffToCloud,
+} from './lib/cloudSync';
 
 export interface BackupPayload {
   version: number;
@@ -79,85 +67,12 @@ const STORAGE_COMPANIES_KEY = 'FATURA_OCR_COMPANIES_V1';
 const STORAGE_ACTIVE_COMPANY_KEY = 'FATURA_OCR_ACTIVE_COMPANY_V1';
 const STORAGE_YEARS_KEY = 'FATURA_OCR_YEARS_V1';
 const STORAGE_ACTIVE_YEAR_KEY = 'FATURA_OCR_ACTIVE_YEAR_V1';
+const STORAGE_CLOUD_SYNCED_UID_KEY = 'FATURA_OCR_CLOUD_SYNCED_UID_V1';
 
 const DEFAULT_COMPANIES = ['Varsayılan Şirket'];
 const DEFAULT_YEARS = [2024, 2025, 2026, 2027];
 
-// Helper to generate sample Mizan items from sample invoices
-function generateSampleMizan(): { items: MizanStockItem[]; movements: MizanMovement[] } {
-  const stockMap = new Map<string, MizanStockItem>();
-  const movements: MizanMovement[] = [];
-  const today = new Date().toISOString().slice(0, 10);
-
-  SAMPLE_INVOICES.forEach((inv) => {
-    inv.items.forEach((item) => {
-      const key = toTurkishLower(item.urunHizmetAdi || '').trim();
-      const miktar = Number(item.miktar) || 1;
-      const fiyat = Number(item.birimFiyat) || 0;
-      const kdv = Number(item.kdvOrani) || 20;
-      const tutar = miktar * fiyat;
-      const kdvTutari = (tutar * kdv) / 100;
-
-      // Add movement
-      movements.push({
-        id: `mov-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-        tarih: inv.metadata.faturaTarihi || today,
-        islemTipi: 'giris',
-        urunAdi: item.urunHizmetAdi,
-        kategori: item.kategori || 'Genel Gider',
-        miktar: miktar,
-        birim: item.birim || 'Adet',
-        birimFiyat: fiyat,
-        kdvOrani: kdv,
-        kdvTutari: kdvTutari,
-        toplamTutar: tutar,
-        faturaNo: inv.metadata.faturaNo,
-      });
-
-      if (!stockMap.has(key)) {
-        stockMap.set(key, {
-          id: `stock-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-          urunAdi: item.urunHizmetAdi,
-          kategori: item.kategori || 'Genel Gider',
-          birim: item.birim || 'Adet',
-          toplamGiris: miktar,
-          toplamCikis: 0,
-          kalanMiktar: miktar,
-          ortalamaBirimFiyat: fiyat,
-          kdvOrani: kdv,
-          toplamDeger: tutar,
-          toplamKdvTutari: kdvTutari,
-          toplamKdvDahilDeger: tutar + kdvTutari,
-          sonIslemTarihi: inv.metadata.faturaTarihi || today,
-          hareketSayisi: 1,
-        });
-      } else {
-        const existing = stockMap.get(key)!;
-        const prevQty = existing.kalanMiktar;
-        const prevPrice = existing.ortalamaBirimFiyat;
-        const newAvg = calculateWeightedAverageCost(prevQty, prevPrice, miktar, fiyat);
-        existing.toplamGiris += miktar;
-        existing.kalanMiktar = existing.toplamGiris - existing.toplamCikis;
-        existing.ortalamaBirimFiyat = newAvg;
-        existing.kdvOrani = kdv;
-        const values = calculateMizanItemValues(existing.kalanMiktar, newAvg, kdv);
-        existing.toplamDeger = values.toplamDeger;
-        existing.toplamKdvTutari = values.toplamKdvTutari;
-        existing.toplamKdvDahilDeger = values.toplamKdvDahilDeger;
-        existing.hareketSayisi += 1;
-      }
-    });
-  });
-
-  return {
-    items: Array.from(stockMap.values()),
-    movements,
-  };
-}
-
 export default function App() {
-  // Navigation: 'fatura-tara' | 'mizan'
-  const [currentSection, setCurrentSection] = useState<AppMainSection>('fatura-tara');
 
   // 1. Uploaded & parsed invoices state
   const [invoices, setInvoices] = useState<ProcessedInvoice[]>(() => {
@@ -220,7 +135,14 @@ export default function App() {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+          const merged = [...parsed];
+          if (!merged.some((c) => turkishEqual(c, 'Muhtelif'))) {
+            merged.push('Muhtelif');
+          }
+          if (!merged.some((c) => turkishEqual(c, 'Gün Sonları'))) {
+            merged.push('Gün Sonları');
+          }
+          return merged;
         }
       }
     } catch (e) {
@@ -280,14 +202,43 @@ export default function App() {
     return 2026;
   });
 
-  const [activeInvoiceId, setActiveInvoiceId] = useState<string>('');
-
-  const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [copySuccess, setCopySuccess] = useState(false);
-  const [isSplitView, setIsSplitView] = useState(false);
-  const [pendingDuplicates, setPendingDuplicates] = useState<DuplicateMatch[] | null>(null);
-  const [pendingNonDuplicates, setPendingNonDuplicates] = useState<ProcessedInvoice[]>([]);
+
+  // Google Auth & Cloud Sync State
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>('idle');
+  const [cloudHydratedUid, setCloudHydratedUid] = useState<string | null>(null);
+  const [cloudConflictModal, setCloudConflictModal] = useState<{
+    user: User;
+    cloudData: CloudWorkspacePayload;
+    cloudMeta: CloudSnapshotMeta;
+    localSummaryCount: number;
+    cloudSummaryCount: number;
+  } | null>(null);
+
+  const cloudMetaRef = useRef<CloudSnapshotMeta>(createEmptyCloudMeta());
+  const skipNextCloudUploadRef = useRef<boolean>(false);
+  const latestWorkspaceRef = useRef<CloudWorkspacePayload>({
+    companies,
+    activeCompany,
+    years,
+    activeYear,
+    mizanCategories,
+    mizanStockItems,
+    mizanMovements,
+    invoices,
+  });
+  latestWorkspaceRef.current = {
+    companies,
+    activeCompany,
+    years,
+    activeYear,
+    mizanCategories,
+    mizanStockItems,
+    mizanMovements,
+    invoices,
+  };
 
   // Sync to localStorage with debounced background writing to prevent main-thread lag with large datasets
   useEffect(() => {
@@ -575,307 +526,333 @@ export default function App() {
     showToast(`🏷️ "${oldCategoryName}" kategorisi "${trimmed}" olarak güncellendi ve tüm kayıtlara uygulandı.`);
   };
 
-  // Helper to commit final validated invoices to state and update categories/KDV
-  const applyProcessedInvoices = (
-    invoicesToAdd: ProcessedInvoice[],
-    invoicesToReplace: { oldId: string; newInvoice: ProcessedInvoice }[] = []
-  ) => {
-    // 1. Process items with categories
-    const processedInvoicesToAdd = invoicesToAdd.map((inv) => ({
-      ...inv,
-      items: inv.items.map((item) => {
-        const pName = item.urunHizmetAdi || '';
-        const categoryFromMizanOrAuto = inferCategoryForProduct(
-          pName,
-          mizanCategories,
-          mizanStockItems
-        );
-        return {
-          ...item,
-          kategori: categoryFromMizanOrAuto,
-        };
-      }),
-    }));
+  const applyCloudPayloadToState = useCallback((cloudData: CloudWorkspacePayload) => {
+    skipNextCloudUploadRef.current = true;
 
-    const processedInvoicesToReplace = invoicesToReplace.map((r) => ({
-      oldId: r.oldId,
-      newInvoice: {
-        ...r.newInvoice,
-        items: r.newInvoice.items.map((item) => {
-          const pName = item.urunHizmetAdi || '';
-          const categoryFromMizanOrAuto = inferCategoryForProduct(
-            pName,
-            mizanCategories,
-            mizanStockItems
+    const mergedCategories = [...(cloudData.mizanCategories || INITIAL_MIZAN_CATEGORIES)];
+    if (!mergedCategories.some((c) => turkishEqual(c, 'Muhtelif'))) {
+      mergedCategories.push('Muhtelif');
+    }
+    if (!mergedCategories.some((c) => turkishEqual(c, 'Gün Sonları'))) {
+      mergedCategories.push('Gün Sonları');
+    }
+
+    const nextCompanies =
+      cloudData.companies && cloudData.companies.length > 0
+        ? cloudData.companies
+        : DEFAULT_COMPANIES;
+    const nextActiveCompany = nextCompanies.includes(cloudData.activeCompany)
+      ? cloudData.activeCompany
+      : nextCompanies[0];
+
+    const nextYears =
+      cloudData.years && cloudData.years.length > 0 ? cloudData.years : DEFAULT_YEARS;
+    const nextActiveYear = nextYears.includes(cloudData.activeYear)
+      ? cloudData.activeYear
+      : nextYears[nextYears.length - 1] || 2026;
+
+    const nextStock = (cloudData.mizanStockItems || []).map(sanitizeStockItem);
+    const nextMovements = cloudData.mizanMovements || [];
+    const nextInvoices = cloudData.invoices || [];
+
+    setCompanies(nextCompanies);
+    setActiveCompany(nextActiveCompany);
+    setYears(nextYears);
+    setActiveYear(nextActiveYear);
+    setMizanCategories(mergedCategories);
+    setMizanStockItems(nextStock);
+    setMizanMovements(nextMovements);
+    setInvoices(nextInvoices);
+  }, []);
+
+  // Auth Readiness & Initial Cloud Handshake
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+
+      if (!firebaseUser) {
+        cloudMetaRef.current = createEmptyCloudMeta();
+        setCloudHydratedUid(null);
+        setCloudConflictModal(null);
+        setSyncStatus('idle');
+        return;
+      }
+
+      try {
+        setSyncStatus('syncing');
+        const cloudResult = await fetchUserCloudState(firebaseUser.uid, firebaseUser);
+        const localData = latestWorkspaceRef.current;
+        const localHasMeaningfulData =
+          localData.mizanStockItems.length > 0 ||
+          localData.mizanMovements.length > 0 ||
+          localData.companies.length > 1;
+
+        const previouslySyncedUid = localStorage.getItem(STORAGE_CLOUD_SYNCED_UID_KEY);
+
+        if (!cloudResult.hasCloudData || !cloudResult.data) {
+          const syncedMeta = await syncWorkspaceDiffToCloud(
+            firebaseUser.uid,
+            firebaseUser,
+            localData,
+            createEmptyCloudMeta()
           );
-          return {
-            ...item,
-            kategori: categoryFromMizanOrAuto,
-          };
-        }),
-      },
-    }));
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          cloudMetaRef.current = syncedMeta;
+          setCloudHydratedUid(firebaseUser.uid);
+          setSyncStatus('synced');
+          showToast('☁️ Google hesabına bağlanıldı ve verileriniz buluta kaydedildi!');
+          return;
+        }
 
-    const allNewProcessed = [
-      ...processedInvoicesToAdd,
-      ...processedInvoicesToReplace.map((r) => r.newInvoice),
-    ];
+        const cloudData = cloudResult.data;
+        const cloudHasMeaningfulData =
+          cloudData.mizanStockItems.length > 0 ||
+          cloudData.mizanMovements.length > 0 ||
+          cloudData.companies.length > 1;
 
-    // Update Mizan stock items' KDV rates if matching
-    let updatedMizanCount = 0;
-    setMizanStockItems((prevStock) => {
-      if (prevStock.length === 0) return prevStock;
-
-      const productKdvUpdates = new Map<string, number>();
-      allNewProcessed.forEach((inv) => {
-        inv.items.forEach((it) => {
-          const name = (it.urunHizmetAdi || '').trim();
-          if (name && it.kdvOrani !== undefined && it.kdvOrani !== null) {
-            productKdvUpdates.set(toTurkishLower(name), Number(it.kdvOrani));
-          }
-        });
-      });
-
-      if (productKdvUpdates.size === 0) return prevStock;
-
-      let changed = false;
-      const updatedStock = prevStock.map((st) => {
-        const stLower = toTurkishLower(st.urunAdi || '').trim();
-        let newKdv: number | undefined = undefined;
-
-        if (productKdvUpdates.has(stLower)) {
-          newKdv = productKdvUpdates.get(stLower);
-        } else {
-          for (const [pNameLower, kdvVal] of productKdvUpdates.entries()) {
-            if (findMizanStockMatch(pNameLower, [st])) {
-              newKdv = kdvVal;
-              break;
+        // If this browser is already linked to this Google account, always pull the latest cloud state seamlessly
+        if (previouslySyncedUid === firebaseUser.uid || !localHasMeaningfulData) {
+          if (cloudHasMeaningfulData || previouslySyncedUid === firebaseUser.uid) {
+            applyCloudPayloadToState(cloudData);
+            cloudMetaRef.current = cloudResult.meta;
+            localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+            setCloudHydratedUid(firebaseUser.uid);
+            setSyncStatus('synced');
+            if (previouslySyncedUid !== firebaseUser.uid) {
+              showToast('☁️ Google hesabınızdaki tüm Mizan verileri bu cihaza yüklendi!');
             }
+            return;
           }
         }
 
-        if (newKdv !== undefined && st.kdvOrani !== newKdv) {
-          changed = true;
-          updatedMizanCount++;
-          const newDeger = st.toplamDeger;
-          const newKdvTutari = (newDeger * newKdv) / 100;
-          return {
-            ...st,
-            kdvOrani: newKdv,
-            toplamKdvTutari: newKdvTutari,
-            toplamKdvDahilDeger: newDeger + newKdvTutari,
-          };
-        }
-        return st;
-      });
-
-      return changed ? updatedStock : prevStock;
-    });
-
-    setInvoices((prev) => {
-      let current = [...prev];
-      processedInvoicesToReplace.forEach((r) => {
-        current = current.map((inv) => (inv.id === r.oldId ? r.newInvoice : inv));
-      });
-      return [...processedInvoicesToAdd, ...current];
-    });
-
-    if (allNewProcessed.length > 0) {
-      setActiveInvoiceId(allNewProcessed[0].id);
-    }
-
-    const totalCount = allNewProcessed.length;
-    if (updatedMizanCount > 0) {
-      showToast(`${totalCount} fatura işlendi. Mizandaki ${updatedMizanCount} ürünün KDV oranı güncellendi!`);
-    } else {
-      showToast(`${totalCount} fatura başarıyla listeye eklendi!`);
-    }
-  };
-
-  // When new invoices are parsed from PDF / scanned
-  const handleInvoicesParsed = (newInvoices: ProcessedInvoice[]) => {
-    // Check for duplicate invoices
-    const duplicates: DuplicateMatch[] = [];
-    const nonDuplicates: ProcessedInvoice[] = [];
-
-    newInvoices.forEach((newInv) => {
-      const newFaturaNo = (newInv.metadata?.faturaNo || '').trim().toLowerCase();
-      const newEttn = (newInv.metadata?.ettn || '').trim().toLowerCase();
-      const newFileName = (newInv.fileName || '').trim().toLowerCase();
-
-      const matched = invoices.find((existInv) => {
-        const existFaturaNo = (existInv.metadata?.faturaNo || '').trim().toLowerCase();
-        const existEttn = (existInv.metadata?.ettn || '').trim().toLowerCase();
-        const existFileName = (existInv.fileName || '').trim().toLowerCase();
-
-        if (newFaturaNo && existFaturaNo && newFaturaNo === existFaturaNo && !newFaturaNo.startsWith('fat-')) {
-          return true;
-        }
-        if (newEttn && existEttn && newEttn === existEttn) {
-          return true;
-        }
-        if (newFileName && existFileName && newFileName === existFileName && newInv.fileSize === existInv.fileSize) {
-          return true;
-        }
-        return false;
-      });
-
-      if (matched) {
-        let matchReason: 'faturaNo' | 'ettn' | 'fileName' = 'faturaNo';
-        const existFaturaNo = (matched.metadata?.faturaNo || '').trim().toLowerCase();
-        const existEttn = (matched.metadata?.ettn || '').trim().toLowerCase();
-        if (newFaturaNo && existFaturaNo && newFaturaNo === existFaturaNo && !newFaturaNo.startsWith('fat-')) {
-          matchReason = 'faturaNo';
-        } else if (newEttn && existEttn && newEttn === existEttn) {
-          matchReason = 'ettn';
-        } else {
-          matchReason = 'fileName';
+        if (!cloudHasMeaningfulData) {
+          const syncedMeta = await syncWorkspaceDiffToCloud(
+            firebaseUser.uid,
+            firebaseUser,
+            localData,
+            cloudResult.meta
+          );
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          cloudMetaRef.current = syncedMeta;
+          setCloudHydratedUid(firebaseUser.uid);
+          setSyncStatus('synced');
+          showToast('☁️ Google hesabına bağlanıldı ve verileriniz eşitlendi!');
+          return;
         }
 
-        duplicates.push({
-          newInvoice: newInv,
-          existingInvoice: matched,
-          matchReason,
-          action: 'skip',
+        // Check if both local and cloud already have identical data
+        const sameStock =
+          localData.mizanStockItems.length === cloudData.mizanStockItems.length &&
+          localData.mizanMovements.length === cloudData.mizanMovements.length &&
+          localData.companies.join('|') === cloudData.companies.join('|') &&
+          localData.mizanStockItems.every((st) =>
+            cloudData.mizanStockItems.some(
+              (c) =>
+                c.id === st.id &&
+                c.kalanMiktar === st.kalanMiktar &&
+                c.toplamDeger === st.toplamDeger
+            )
+          );
+
+        if (sameStock) {
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          cloudMetaRef.current = cloudResult.meta;
+          setCloudHydratedUid(firebaseUser.uid);
+          setSyncStatus('synced');
+          return;
+        }
+
+        setCloudConflictModal({
+          user: firebaseUser,
+          cloudData,
+          cloudMeta: cloudResult.meta,
+          localSummaryCount:
+            localData.mizanStockItems.length + localData.mizanMovements.length,
+          cloudSummaryCount:
+            cloudData.mizanStockItems.length + cloudData.mizanMovements.length,
         });
-      } else {
-        nonDuplicates.push(newInv);
-      }
-    });
-
-    if (duplicates.length > 0) {
-      setPendingDuplicates(duplicates);
-      setPendingNonDuplicates(nonDuplicates);
-    } else {
-      applyProcessedInvoices(newInvoices);
-    }
-  };
-
-  const handleConfirmDuplicates = (decisions: DuplicateMatch[]) => {
-    const invoicesToAdd: ProcessedInvoice[] = [...pendingNonDuplicates];
-    const invoicesToReplace: { oldId: string; newInvoice: ProcessedInvoice }[] = [];
-
-    decisions.forEach((d) => {
-      if (d.action === 'keepBoth') {
-        invoicesToAdd.push(d.newInvoice);
-      } else if (d.action === 'replace') {
-        invoicesToReplace.push({ oldId: d.existingInvoice.id, newInvoice: d.newInvoice });
-      }
-    });
-
-    setPendingDuplicates(null);
-    setPendingNonDuplicates([]);
-
-    if (invoicesToAdd.length > 0 || invoicesToReplace.length > 0) {
-      applyProcessedInvoices(invoicesToAdd, invoicesToReplace);
-    } else {
-      showToast('Mükerrer faturalar atlandı, listeye ekleme yapılmadı.');
-    }
-  };
-
-  const handleAttachDocument = (invoiceId: string, dataUrl: string, fileType: string) => {
-    saveInvoiceDocument(invoiceId, dataUrl);
-    setInvoices((prev) =>
-      prev.map((inv) => (inv.id === invoiceId ? { ...inv, fileDataUrl: dataUrl, fileType } : inv))
-    );
-    showToast('Fatura belgesi başarıyla güncellendi.');
-  };
-
-  // Clear all
-  const handleClearAll = () => {
-    setInvoices([]);
-    setMasterExcelRows([]);
-    setMizanStockItems([]);
-    setMizanMovements([]);
-    setActiveInvoiceId('');
-    showToast('Tüm faturalar, Excel tablosu ve Mizan temizlendi.');
-  };
-
-  // Active invoice helper
-  const activeInvoiceIndex = useMemo(() => {
-    return invoices.findIndex((i) => i.id === activeInvoiceId);
-  }, [invoices, activeInvoiceId]);
-
-  const activeInvoice = useMemo(() => {
-    if (activeInvoiceIndex >= 0) return invoices[activeInvoiceIndex];
-    return invoices[0];
-  }, [invoices, activeInvoiceIndex]);
-
-  const handleNextInvoice = () => {
-    if (activeInvoiceIndex < invoices.length - 1) {
-      setActiveInvoiceId(invoices[activeInvoiceIndex + 1].id);
-    }
-  };
-
-  const handlePrevInvoice = () => {
-    if (activeInvoiceIndex > 0) {
-      setActiveInvoiceId(invoices[activeInvoiceIndex - 1].id);
-    }
-  };
-
-  // Transfer items from Middle Editor to Right Excel Table
-  const handleTransferItemsToExcel = (
-    itemsToTransfer: InvoiceItem[],
-    sourceInvoice: ProcessedInvoice
-  ) => {
-    const newMasterRows: MasterExcelRow[] = itemsToTransfer.map((item) => ({
-      id: `excel-row-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-      urunAdi: item.urunHizmetAdi,
-      miktar: item.miktar,
-      birim: item.birim || 'Adet',
-      fiyat: item.birimFiyat,
-      kdvOrani: item.kdvOrani ?? 20,
-      kategori: item.kategori || 'Diğer',
-      sourceInvoiceId: sourceInvoice.id,
-      sourceInvoiceNo: sourceInvoice.metadata.faturaNo,
-    }));
-
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== sourceInvoice.id) return inv;
-        const transferredItemIds = itemsToTransfer.map((x) => x.id);
-        const updatedItems = inv.items.map((it) =>
-          transferredItemIds.includes(it.id) ? { ...it, isTransferred: true } : it
+        setSyncStatus('idle');
+      } catch (err: any) {
+        console.error('Initial cloud sync error:', err);
+        setSyncStatus('error');
+        showToast(
+          `❌ Bulut eşitleme hatası: ${err?.message || 'Lütfen tekrar deneyin.'}`
         );
-        return { ...inv, items: updatedItems };
-      })
-    );
-
-    setMasterExcelRows((prev) => [...prev, ...newMasterRows]);
-    showToast(
-      `${itemsToTransfer.length} ürün sağdaki Excel tablosuna aktarıldı!`
-    );
-  };
-
-  // Transfer all items from all invoices
-  const handleTransferAllInvoicesToExcel = () => {
-    const allNewRows: MasterExcelRow[] = [];
-
-    invoices.forEach((inv) => {
-      inv.items.forEach((item) => {
-        allNewRows.push({
-          id: `excel-row-${Date.now()}-${Math.random().toString(36).substr(2, 7)}`,
-          urunAdi: item.urunHizmetAdi,
-          miktar: item.miktar,
-          birim: item.birim || 'Adet',
-          fiyat: item.birimFiyat,
-          kdvOrani: item.kdvOrani ?? 20,
-          kategori: item.kategori || 'Diğer',
-          sourceInvoiceId: inv.id,
-          sourceInvoiceNo: inv.metadata.faturaNo,
-        });
-      });
+      }
     });
 
-    setInvoices((prev) =>
-      prev.map((inv) => ({
-        ...inv,
-        items: inv.items.map((it) => ({ ...it, isTransferred: true })),
-      }))
-    );
+    return () => unsubscribe();
+  }, [applyCloudPayloadToState]);
 
-    setMasterExcelRows(allNewRows);
-    showToast(`Tüm faturalardaki ${allNewRows.length} ürün Excel tablosuna aktarıldı!`);
+  // Live Cross-Device Cloud Listener (gated on authReady + user + completed handshake)
+  useEffect(() => {
+    if (!authReady || !user?.uid || cloudHydratedUid !== user.uid) return;
+
+    const unsubscribe = subscribeToUserCloudState(user.uid, user, {
+      onWorkspaceUpdate: (ws, wsHash) => {
+        if (wsHash === cloudMetaRef.current.workspaceHash) return;
+        skipNextCloudUploadRef.current = true;
+        cloudMetaRef.current.workspaceHash = wsHash;
+
+        const mergedCategories = [...(ws.mizanCategories || INITIAL_MIZAN_CATEGORIES)];
+        if (!mergedCategories.some((c) => turkishEqual(c, 'Muhtelif'))) {
+          mergedCategories.push('Muhtelif');
+        }
+        if (!mergedCategories.some((c) => turkishEqual(c, 'Gün Sonları'))) {
+          mergedCategories.push('Gün Sonları');
+        }
+
+        setCompanies(ws.companies);
+        setActiveCompany(ws.activeCompany);
+        setYears(ws.years);
+        setActiveYear(ws.activeYear);
+        setMizanCategories(mergedCategories);
+        setSyncStatus('synced');
+      },
+      onStockUpdate: (items, hashes) => {
+        skipNextCloudUploadRef.current = true;
+        cloudMetaRef.current.stockHashes = hashes;
+        setMizanStockItems(items);
+        setSyncStatus('synced');
+      },
+      onMovementsUpdate: (movs, hashes) => {
+        skipNextCloudUploadRef.current = true;
+        cloudMetaRef.current.movementHashes = hashes;
+        setMizanMovements(movs);
+        setSyncStatus('synced');
+      },
+      onInvoicesUpdate: (invs, hashes) => {
+        skipNextCloudUploadRef.current = true;
+        cloudMetaRef.current.invoiceHashes = hashes;
+        setInvoices(invs);
+        setSyncStatus('synced');
+      },
+      onError: (err) => {
+        console.error('Live cloud sync listener error:', err);
+        setSyncStatus('error');
+      },
+    });
+
+    return unsubscribe;
+  }, [authReady, user, cloudHydratedUid]);
+
+  // Debounced Diff-Based Cloud Save on Local Changes
+  useEffect(() => {
+    if (!authReady || !user?.uid || cloudHydratedUid !== user.uid) return;
+
+    if (skipNextCloudUploadRef.current) {
+      skipNextCloudUploadRef.current = false;
+      return;
+    }
+
+    setSyncStatus('syncing');
+    const timer = setTimeout(async () => {
+      try {
+        const nextMeta = await syncWorkspaceDiffToCloud(
+          user.uid,
+          user,
+          latestWorkspaceRef.current,
+          cloudMetaRef.current
+        );
+        cloudMetaRef.current = nextMeta;
+        setSyncStatus('synced');
+      } catch (err: any) {
+        console.error('Debounced cloud sync error:', err);
+        setSyncStatus('error');
+        showToast('❌ Buluta kaydedilirken hata oluştu.');
+      }
+    }, 1200);
+
+    return () => clearTimeout(timer);
+  }, [
+    authReady,
+    user,
+    cloudHydratedUid,
+    companies,
+    activeCompany,
+    years,
+    activeYear,
+    mizanCategories,
+    mizanStockItems,
+    mizanMovements,
+    invoices,
+  ]);
+
+  const handleGoogleSignIn = async () => {
+    try {
+      const signedInUser = await signInWithGoogle();
+      if (!signedInUser) return;
+      showToast(`👋 Hoş geldiniz, ${signedInUser.displayName || signedInUser.email}`);
+    } catch (err: any) {
+      showToast(`❌ ${err?.message || 'Google girişi başarısız oldu.'}`);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    try {
+      localStorage.removeItem(STORAGE_CLOUD_SYNCED_UID_KEY);
+      await signOutGoogle();
+      showToast('Google hesabından çıkış yapıldı. Verileriniz bu cihazda yerel olarak korunuyor.');
+    } catch (err: any) {
+      showToast(`❌ Çıkış yapılırken hata: ${err?.message || 'Bilinmeyen hata'}`);
+    }
+  };
+
+  const handleManualSyncNow = async () => {
+    if (!user) return;
+    try {
+      setSyncStatus('syncing');
+      const nextMeta = await syncWorkspaceDiffToCloud(
+        user.uid,
+        user,
+        latestWorkspaceRef.current,
+        cloudMetaRef.current
+      );
+      localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, user.uid);
+      cloudMetaRef.current = nextMeta;
+      setSyncStatus('synced');
+      showToast('✅ Tüm verileriniz Google hesabınızla eşitlendi.');
+    } catch (err: any) {
+      console.error('Manual sync error:', err);
+      setSyncStatus('error');
+      showToast(`❌ Eşitleme hatası: ${err?.message || 'Bilinmeyen hata'}`);
+    }
+  };
+
+  const handleResolveConflictUseCloud = () => {
+    if (!cloudConflictModal) return;
+    applyCloudPayloadToState(cloudConflictModal.cloudData);
+    localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, cloudConflictModal.user.uid);
+    cloudMetaRef.current = cloudConflictModal.cloudMeta;
+    setCloudHydratedUid(cloudConflictModal.user.uid);
+    setCloudConflictModal(null);
+    setSyncStatus('synced');
+    showToast('☁️ Google hesabınızdaki veriler bu cihaza başarıyla yüklendi!');
+  };
+
+  const handleResolveConflictKeepLocal = async () => {
+    if (!cloudConflictModal) return;
+    const { user: targetUser, cloudMeta } = cloudConflictModal;
+    setCloudConflictModal(null);
+    try {
+      setSyncStatus('syncing');
+      const nextMeta = await syncWorkspaceDiffToCloud(
+        targetUser.uid,
+        targetUser,
+        latestWorkspaceRef.current,
+        cloudMeta
+      );
+      localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, targetUser.uid);
+      cloudMetaRef.current = nextMeta;
+      setCloudHydratedUid(targetUser.uid);
+      setSyncStatus('synced');
+      showToast('☁️ Bu cihazdaki veriler Google hesabınıza kaydedildi!');
+    } catch (err: any) {
+      console.error('Conflict local upload error:', err);
+      setSyncStatus('error');
+      showToast(`❌ Yükleme hatası: ${err?.message || 'Bilinmeyen hata'}`);
+    }
   };
 
   // Active company and active year filtered Mizan Stock Items & Movements
@@ -1324,6 +1301,133 @@ export default function App() {
     showToast(`Manuel stok hareketi ${activeCompany} (${activeYear}) Mizanına kaydedildi.`);
   };
 
+  // GÜN SONLARI kategorisine özel toplu gün sonu satış/Z raporu girişi
+  const handleBulkAddGunSonuEntries = (
+    categoryName: string,
+    entries: {
+      tarih: string;
+      kdvDahil: number;
+      kdvOrani: number;
+      belgeNo?: string;
+    }[],
+    groupingMode: 'consolidated' | 'per_date' = 'consolidated'
+  ) => {
+    if (!entries || entries.length === 0) return;
+
+    const validEntries = entries.filter((e) => Number(e.kdvDahil) > 0 && e.tarih);
+
+    if (validEntries.length === 0) {
+      showToast('Lütfen en az bir geçerli tarih ve KDV dahil tutar giriniz.');
+      return;
+    }
+
+    let totalGrossEntered = 0;
+    let totalNetDeducted = 0;
+    const newMovements: MizanMovement[] = [];
+
+    validEntries.forEach((entry, idx) => {
+      const gross = Number(entry.kdvDahil);
+      const rate = Number(entry.kdvOrani) ?? 20;
+      // KDV Hariç Matrah = KDV Dahil / (1 + KDV/100)
+      const net = Number((gross / (1 + rate / 100)).toFixed(2));
+      const kdvTutari = Number((gross - net).toFixed(2));
+
+      totalGrossEntered += gross;
+      totalNetDeducted += net;
+
+      const urunAdi =
+        groupingMode === 'per_date'
+          ? `Gün Sonu Satışı (${entry.tarih})`
+          : `Gün Sonu Satışları (%${rate} KDV)`;
+
+      newMovements.push({
+        id: `mov-gs-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 4)}`,
+        companyName: activeCompany,
+        year: activeYear,
+        tarih: entry.tarih,
+        islemTipi: 'cikis', // Çıkış: Toplam Mizanı düşürür, eksiye çeker
+        urunAdi,
+        kategori: categoryName,
+        miktar: net,
+        birim: 'TL',
+        birimFiyat: 1,
+        kdvOrani: rate,
+        kdvTutari,
+        toplamTutar: net,
+        faturaNo: entry.belgeNo?.trim() || `Z Raporu (${entry.tarih})`,
+      });
+    });
+
+    // 1. Hareketleri ekle
+    setMizanMovements((prev) => [...newMovements, ...prev]);
+
+    // 2. Mizan stoklarını çıkış olarak güncelle
+    const getStockKey = (uAdi: string, brm: string) =>
+      `${toTurkishLower(uAdi || '').trim()}_${toTurkishLower(brm || 'TL').trim()}`;
+
+    setMizanStockItems((prevStock) => {
+      const otherStock = prevStock.filter((st) => {
+        const c = st.companyName || DEFAULT_COMPANIES[0];
+        const y = st.year || 2026;
+        return !(c === activeCompany && y === activeYear);
+      });
+
+      const activeStock = prevStock.filter((st) => {
+        const c = st.companyName || DEFAULT_COMPANIES[0];
+        const y = st.year || 2026;
+        return c === activeCompany && y === activeYear;
+      });
+
+      const stockMap = new Map<string, MizanStockItem>();
+      activeStock.forEach((st) => stockMap.set(getStockKey(st.urunAdi, st.birim), { ...st }));
+
+      newMovements.forEach((mov) => {
+        const key = getStockKey(mov.urunAdi, mov.birim);
+        if (stockMap.has(key)) {
+          const item = stockMap.get(key)!;
+          item.toplamCikis += mov.miktar;
+          item.kalanMiktar = item.toplamGiris - item.toplamCikis;
+          item.ortalamaBirimFiyat = 1;
+          item.kdvOrani = mov.kdvOrani;
+          const values = calculateMizanItemValues(item.kalanMiktar, 1, mov.kdvOrani ?? 20);
+          item.toplamDeger = values.toplamDeger;
+          item.toplamKdvTutari = values.toplamKdvTutari;
+          item.toplamKdvDahilDeger = values.toplamKdvDahilDeger;
+          item.sonIslemTarihi = mov.tarih;
+          item.hareketSayisi += 1;
+        } else {
+          // Henüz stok kaydı yoksa eksi bakiye ile oluşturulur
+          const qty = -mov.miktar;
+          const values = calculateMizanItemValues(qty, 1, mov.kdvOrani ?? 20);
+          stockMap.set(key, {
+            id: `stock-gs-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+            companyName: activeCompany,
+            year: activeYear,
+            urunAdi: mov.urunAdi,
+            kategori: categoryName,
+            birim: 'TL',
+            toplamGiris: 0,
+            toplamCikis: mov.miktar,
+            kalanMiktar: qty,
+            ortalamaBirimFiyat: 1,
+            kdvOrani: mov.kdvOrani,
+            toplamDeger: values.toplamDeger,
+            toplamKdvTutari: values.toplamKdvTutari,
+            toplamKdvDahilDeger: values.toplamKdvDahilDeger,
+            sonIslemTarihi: mov.tarih,
+            hareketSayisi: 1,
+          });
+        }
+      });
+
+      return [...otherStock, ...Array.from(stockMap.values())];
+    });
+
+    showToast(
+      `✅ ${validEntries.length} adet Gün Sonu kaydı işlendi: KDV Dahil: ${formatCurrency(totalGrossEntered)} ➔ Mizandan Düşülen Net Matrah: -${formatCurrency(totalNetDeducted)}`
+    );
+  };
+
   const handleClearMizan = () => {
     // Only clear for activeCompany and activeYear
     setMizanStockItems((prev) =>
@@ -1359,7 +1463,6 @@ export default function App() {
 
   const handleIssueInvoiceFromMizan = (newInvoice: ProcessedInvoice, deductedRows: MasterExcelRow[]) => {
     setInvoices((prev) => [newInvoice, ...prev]);
-    setActiveInvoiceId(newInvoice.id);
     if (deductedRows.length > 0) {
       handleDeductFromMizan(deductedRows);
     }
@@ -1457,157 +1560,7 @@ export default function App() {
     showToast(`⚖️ Stok düzeltildi: "${negativeItem.urunAdi}" silindi, ${quantityToDeduct} ${targetItem.birim} "${targetItem.urunAdi}" stokundan düşüldü.`);
   };
 
-  // Middle Editor handlers
-  const handleUpdateItem = (
-    invoiceId: string,
-    itemId: string,
-    field: keyof InvoiceItem,
-    value: any
-  ) => {
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        const updatedItems = inv.items.map((it) =>
-          it.id === itemId ? { ...it, [field]: value } : it
-        );
-        return { ...inv, items: updatedItems };
-      })
-    );
-  };
 
-  const handleAddItem = (invoiceId: string) => {
-    const targetId = invoiceId || activeInvoice?.id;
-    if (!targetId) return;
-
-    const newItem: InvoiceItem = {
-      id: `item-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-      siraNo: (activeInvoice?.items.length || 0) + 1,
-      urunHizmetAdi: 'Yeni Ürün / Hizmet',
-      miktar: 1,
-      birim: 'Adet',
-      birimFiyat: 0,
-      kdvOrani: 20,
-      kdvTutari: 0,
-      satirToplami: 0,
-      kategori: 'Genel Gider',
-      paraBirimi: 'TRY',
-      isTransferred: false,
-    };
-
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== targetId) return inv;
-        return { ...inv, items: [...inv.items, newItem] };
-      })
-    );
-    showToast('Yeni satır eklendi.');
-  };
-
-  const handleDeleteItem = (invoiceId: string, itemId: string) => {
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        return { ...inv, items: inv.items.filter((it) => it.id !== itemId) };
-      })
-    );
-    showToast('Satır başarıyla silindi.');
-  };
-
-  const handleDeleteMultipleItems = (invoiceId: string, itemIds: string[]) => {
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        return { ...inv, items: inv.items.filter((it) => !itemIds.includes(it.id)) };
-      })
-    );
-    showToast(`${itemIds.length} satır silindi.`);
-  };
-
-  const handleDuplicateItem = (invoiceId: string, item: InvoiceItem) => {
-    const duplicate: InvoiceItem = {
-      ...item,
-      id: `item-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-      siraNo: item.siraNo + 1,
-      urunHizmetAdi: `${item.urunHizmetAdi} (Kopya)`,
-      isTransferred: false,
-    };
-
-    setInvoices((prev) =>
-      prev.map((inv) => {
-        if (inv.id !== invoiceId) return inv;
-        return { ...inv, items: [...inv.items, duplicate] };
-      })
-    );
-    showToast('Satır kopyalandı.');
-  };
-
-  const handleDeleteInvoice = (invoiceId: string) => {
-    const remaining = invoices.filter((i) => i.id !== invoiceId);
-    setInvoices(remaining);
-    if (activeInvoiceId === invoiceId && remaining.length > 0) {
-      setActiveInvoiceId(remaining[0].id);
-    }
-    showToast('Fatura listeden kaldırıldı.');
-  };
-
-  // Right Table handlers
-  const handleUpdateMasterExcelRow = (
-    rowId: string,
-    field: keyof MasterExcelRow,
-    value: any
-  ) => {
-    setMasterExcelRows((prev) =>
-      prev.map((r) => (r.id === rowId ? { ...r, [field]: value } : r))
-    );
-  };
-
-  const handleDeleteMasterExcelRow = (rowId: string) => {
-    setMasterExcelRows((prev) => prev.filter((r) => r.id !== rowId));
-    showToast('Satır Excel tablosundan silindi.');
-  };
-
-  const handleDeleteMultipleMasterExcelRows = (rowIds: string[]) => {
-    setMasterExcelRows((prev) => prev.filter((r) => !rowIds.includes(r.id)));
-    showToast(`${rowIds.length} satır Excel tablosundan silindi.`);
-  };
-
-  const handleAddMasterExcelRow = () => {
-    const newRow: MasterExcelRow = {
-      id: `excel-row-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-      urunAdi: 'Yeni Ürün Kalemi',
-      miktar: 1,
-      birim: 'Adet',
-      fiyat: 0,
-      kdvOrani: 20,
-      kategori: 'Genel Gider',
-    };
-    setMasterExcelRows((prev) => [...prev, newRow]);
-    showToast('Excel tablosuna yeni boş satır eklendi.');
-  };
-
-  const handleClearAllMasterExcelRows = () => {
-    setMasterExcelRows([]);
-    showToast('Excel tablosundaki tüm satırlar temizlendi.');
-  };
-
-  const handleDirectMasterExcelExport = () => {
-    if (masterExcelRows.length === 0) {
-      showToast('Excel tablosunda henüz ürün bulunmuyor. Önce orta kısımdan aktarın.');
-      return;
-    }
-    exportMasterExcelFile(masterExcelRows);
-    showToast('Excel dosyası (.xlsx) başarıyla indirildi!');
-  };
-
-  const handleCopyClipboard = async () => {
-    if (masterExcelRows.length === 0) return;
-    const success = await copyMasterExcelRowsToClipboard(masterExcelRows);
-    if (success) {
-      setCopySuccess(true);
-      showToast('Excel tablosu panoya kopyalandı! Excel programında Ctrl+V yapabilirsiniz.');
-      setTimeout(() => setCopySuccess(false), 2500);
-    }
-  };
 
   // 🌟 VERİLERİ YEDEKLE (JSON EXPORT - Şirketler & Yıllar Dahil - UTF-8 Güvenli)
   const handleBackupData = () => {
@@ -1807,235 +1760,113 @@ export default function App() {
     <div className="min-h-screen bg-slate-100 text-slate-900 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">
       {/* Top Main Navigation Header */}
       <Header
-        currentSection={currentSection}
-        setCurrentSection={setCurrentSection}
-        invoices={invoices}
-        masterExcelRows={masterExcelRows}
         totalMizanItems={activeCompanyStockItems.length}
-        activeInvoiceId={activeInvoiceId}
-        setActiveInvoiceId={setActiveInvoiceId}
-        onUploadClick={() => setIsUploadModalOpen(true)}
-        onExportExcel={handleDirectMasterExcelExport}
-        onCopyClipboard={handleCopyClipboard}
-        onClearAll={handleClearAll}
-        copySuccess={copySuccess}
         onBackupData={handleBackupData}
         onRestoreData={handleRestoreData}
+        user={user}
+        authReady={authReady}
+        syncStatus={syncStatus}
+        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignOut={handleGoogleSignOut}
+        onManualSyncNow={handleManualSyncNow}
       />
 
-      {/* Main Section Content */}
+      {/* Main Section Content: MİZAN */}
       <main className="flex-1 w-full">
-        {currentSection === 'fatura-tara' ? (
-          /* 1. ANA BÖLÜM: FATURA TARA (3 Sütunlu Çalışma Alanı) */
-          <div className="max-w-[1720px] mx-auto p-3 sm:p-4 lg:p-6">
-            {invoices.length === 0 ? (
-              <div className="max-w-4xl mx-auto py-12">
-                <FileUploadArea
-                  onInvoicesParsed={handleInvoicesParsed}
-                  hasInvoices={false}
-                  mizanCategories={mizanCategories}
-                />
-              </div>
-            ) : (
-              <div>
-                {/* View Switcher Toolbar */}
-                <div className="mb-3 flex items-center justify-between gap-3 bg-white p-2 sm:px-4 rounded-xl border border-slate-200 shadow-2xs">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-slate-700">Çalışma Modu:</span>
-                    <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-xs font-semibold">
-                      <button
-                        type="button"
-                        onClick={() => setIsSplitView(false)}
-                        className={`px-3 py-1 rounded-md transition-all cursor-pointer flex items-center gap-1.5 ${
-                          !isSplitView
-                            ? 'bg-white text-indigo-700 shadow-xs font-bold'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <Layers className="w-3.5 h-3.5" />
-                        <span>3 Sütunlu Görünüm</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setIsSplitView(true)}
-                        className={`px-3 py-1 rounded-md transition-all cursor-pointer flex items-center gap-1.5 ${
-                          isSplitView
-                            ? 'bg-indigo-600 text-white shadow-xs font-bold'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <Receipt className="w-3.5 h-3.5" />
-                        <span>Bölünmüş Ekran (Split View - PDF & Editör)</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="hidden sm:flex items-center gap-3 text-xs text-slate-500 font-medium">
-                    <span>Toplam <strong>{invoices.length}</strong> fatura</span>
-                    <span>•</span>
-                    <span>Excel'de <strong>{masterExcelRows.length}</strong> kalem</span>
-                  </div>
-                </div>
-
-                {!isSplitView ? (
-                  /* STANDART 3 SÜTUNLU GÖRÜNÜM */
-                  <div className="grid grid-cols-12 gap-4 items-start">
-                    {/* 1. SOL PANEL: PDF Yükle ve Sıralı Fatura Listesi */}
-                    <div className="col-span-12 lg:col-span-3 h-[calc(100vh-185px)] min-h-[500px]">
-                      <InvoiceQueuePanel
-                        invoices={invoices}
-                        activeInvoiceId={activeInvoiceId}
-                        onSelectInvoice={(id) => setActiveInvoiceId(id)}
-                        onDeleteInvoice={handleDeleteInvoice}
-                        onUploadClick={() => setIsUploadModalOpen(true)}
-                        onTransferAllInvoicesToExcel={handleTransferAllInvoicesToExcel}
-                      />
-                    </div>
-
-                    {/* 2. ORTA PANEL: Aktif Fatura Ürünlerini Düzenle & Sağdaki Excel'e Aktar */}
-                    <div className="col-span-12 lg:col-span-4 xl:col-span-4 h-[calc(100vh-185px)] min-h-[500px]">
-                      <InvoiceMiddleEditor
-                        invoice={activeInvoice}
-                        allInvoices={invoices}
-                        invoiceIndex={activeInvoiceIndex >= 0 ? activeInvoiceIndex : 0}
-                        totalInvoices={invoices.length}
-                        onUpdateItem={handleUpdateItem}
-                        onAddItem={handleAddItem}
-                        onDeleteItem={handleDeleteItem}
-                        onDeleteMultipleItems={handleDeleteMultipleItems}
-                        onDuplicateItem={handleDuplicateItem}
-                        onTransferItemsToExcel={handleTransferItemsToExcel}
-                        onNextInvoice={handleNextInvoice}
-                        onPrevInvoice={handlePrevInvoice}
-                        mizanCategories={mizanCategories}
-                        onSwitchToMizan={() => setCurrentSection('mizan')}
-                        isSplitView={false}
-                        onToggleSplitView={() => setIsSplitView(true)}
-                        onAttachDocument={handleAttachDocument}
-                      />
-                    </div>
-
-                    {/* 3. SAĞ PANEL: Excel Tablosu (A-F) & Mizana Stok Ekle / Düşür Butonları */}
-                    <div className="col-span-12 lg:col-span-5 xl:col-span-5 h-[calc(100vh-185px)] min-h-[500px]">
-                      <MasterExcelTable
-                        rows={masterExcelRows}
-                        onUpdateRow={handleUpdateMasterExcelRow}
-                        onDeleteRow={handleDeleteMasterExcelRow}
-                        onDeleteMultipleRows={handleDeleteMultipleMasterExcelRows}
-                        onAddRow={handleAddMasterExcelRow}
-                        onClearAllRows={handleClearAllMasterExcelRows}
-                        onAddToMizan={handleAddToMizan}
-                        onDeductFromMizan={handleDeductFromMizan}
-                        mizanCategories={mizanCategories}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  /* 📑 BÖLÜNMÜŞ EKRAN (SPLIT VIEW) GÖRÜNÜMÜ: SOL BELGE, SAĞ EDİTÖR + SEÇİLEBİLİR KUYRUK */
-                  <div className="grid grid-cols-12 gap-4 items-start">
-                    {/* SOL KUYRUK (Daraltılmış veya Hızlı Seçim) */}
-                    <div className="col-span-12 lg:col-span-2 h-[calc(100vh-185px)] min-h-[500px]">
-                      <InvoiceQueuePanel
-                        invoices={invoices}
-                        activeInvoiceId={activeInvoiceId}
-                        onSelectInvoice={(id) => setActiveInvoiceId(id)}
-                        onDeleteInvoice={handleDeleteInvoice}
-                        onUploadClick={() => setIsUploadModalOpen(true)}
-                        onTransferAllInvoicesToExcel={handleTransferAllInvoicesToExcel}
-                      />
-                    </div>
-
-                    {/* SOL BELGE ÖNİZLEME (ORİJİNAL FATURA PDF / GÖRSEL) */}
-                    <div className="col-span-12 lg:col-span-5 h-[calc(100vh-185px)] min-h-[500px]">
-                      <InvoiceDocumentViewer
-                        invoice={activeInvoice}
-                        onAttachDocument={handleAttachDocument}
-                      />
-                    </div>
-
-                    {/* SAĞ EDİTÖR (KALEMLER & EXCEL'E AKTARIM) */}
-                    <div className="col-span-12 lg:col-span-5 h-[calc(100vh-185px)] min-h-[500px]">
-                      <InvoiceMiddleEditor
-                        invoice={activeInvoice}
-                        allInvoices={invoices}
-                        invoiceIndex={activeInvoiceIndex >= 0 ? activeInvoiceIndex : 0}
-                        totalInvoices={invoices.length}
-                        onUpdateItem={handleUpdateItem}
-                        onAddItem={handleAddItem}
-                        onDeleteItem={handleDeleteItem}
-                        onDeleteMultipleItems={handleDeleteMultipleItems}
-                        onDuplicateItem={handleDuplicateItem}
-                        onTransferItemsToExcel={handleTransferItemsToExcel}
-                        onNextInvoice={handleNextInvoice}
-                        onPrevInvoice={handlePrevInvoice}
-                        mizanCategories={mizanCategories}
-                        onSwitchToMizan={() => setCurrentSection('mizan')}
-                        isSplitView={true}
-                        onToggleSplitView={() => setIsSplitView(false)}
-                        onAttachDocument={handleAttachDocument}
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        ) : (
-          /* 2. ANA BÖLÜM: MİZAN (Şirket & Yıl Yönetimi, Kategorilere Göre Stoklar ve Hareketler) */
-          <MizanView
-            stockItems={activeCompanyStockItems}
-            movements={activeCompanyMovements}
-            allMizanStockItems={mizanStockItems}
-            companies={companies}
-            activeCompany={activeCompany}
-            onSelectCompany={setActiveCompany}
-            onAddCompany={handleAddCompany}
-            onDeleteCompany={handleDeleteCompany}
-            onRenameCompany={handleRenameCompany}
-            years={years}
-            activeYear={activeYear}
-            onSelectYear={setActiveYear}
-            onAddYear={handleAddYear}
-            onTransferPreviousYearBalances={handleTransferPreviousYearBalances}
-            onAddManualMovement={handleAddManualMovement}
-            onClearMizan={handleClearMizan}
-            onDeleteStockItem={handleDeleteMizanStockItem}
-            onUpdateStockItem={handleUpdateMizanStockItem}
-            onSwitchToScan={() => setCurrentSection('fatura-tara')}
-            mizanCategories={mizanCategories}
-            onAddCategory={handleAddMizanCategory}
-            onEditCategory={handleEditMizanCategory}
-            onDeleteCategory={handleDeleteMizanCategory}
-            onAddToMizan={handleAddToMizan}
-            onDeductFromMizan={handleDeductFromMizan}
-            onIssueInvoice={handleIssueInvoiceFromMizan}
-            onReconcileNegativeStock={handleReconcileNegativeStock}
-          />
-        )}
+        <MizanView
+          stockItems={activeCompanyStockItems}
+          movements={activeCompanyMovements}
+          allMizanStockItems={mizanStockItems}
+          companies={companies}
+          activeCompany={activeCompany}
+          onSelectCompany={setActiveCompany}
+          onAddCompany={handleAddCompany}
+          onDeleteCompany={handleDeleteCompany}
+          onRenameCompany={handleRenameCompany}
+          years={years}
+          activeYear={activeYear}
+          onSelectYear={setActiveYear}
+          onAddYear={handleAddYear}
+          onTransferPreviousYearBalances={handleTransferPreviousYearBalances}
+          onAddManualMovement={handleAddManualMovement}
+          onClearMizan={handleClearMizan}
+          onDeleteStockItem={handleDeleteMizanStockItem}
+          onUpdateStockItem={handleUpdateMizanStockItem}
+          mizanCategories={mizanCategories}
+          onAddCategory={handleAddMizanCategory}
+          onEditCategory={handleEditMizanCategory}
+          onDeleteCategory={handleDeleteMizanCategory}
+          onAddToMizan={handleAddToMizan}
+          onDeductFromMizan={handleDeductFromMizan}
+          onIssueInvoice={handleIssueInvoiceFromMizan}
+          onReconcileNegativeStock={handleReconcileNegativeStock}
+          onAddGunSonuEntries={handleBulkAddGunSonuEntries}
+        />
       </main>
 
-      {/* Duplicate Invoices Detection Modal */}
-      {pendingDuplicates && (
-        <DuplicateInvoiceModal
-          duplicates={pendingDuplicates}
-          onConfirm={handleConfirmDuplicates}
-          onCancel={() => {
-            setPendingDuplicates(null);
-            setPendingNonDuplicates([]);
-          }}
-        />
+      {/* Google Cloud Sync Conflict Resolution Modal */}
+      {cloudConflictModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                <Cloud className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Bulutta ve Bu Cihazda Veri Bulundu
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  <strong>{cloudConflictModal.user.email}</strong> hesabınızda kayıtlı veriler ile bu cihazdaki yerel veriler farklı. Hangisini kullanmak istersiniz?
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200">
+                <div className="font-bold text-indigo-900">Google Hesabı (Bulut)</div>
+                <div className="text-indigo-700 mt-1">
+                  {cloudConflictModal.cloudData.mizanStockItems.length} stok,{' '}
+                  {cloudConflictModal.cloudData.mizanMovements.length} hareket
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="font-bold text-slate-800">Bu Cihaz (Yerel)</div>
+                <div className="text-slate-600 mt-1">
+                  {mizanStockItems.length} stok, {mizanMovements.length} hareket
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Seçiminizden sonra telefon ve bilgisayarda verileriniz otomatik eşitlenecektir.</span>
+            </div>
+
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleResolveConflictUseCloud}
+                className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <DownloadCloud className="w-4 h-4" />
+                <span>Buluttaki Verileri İndir ve Kullan (Önerilen)</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleResolveConflictKeepLocal}
+                className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <UploadCloud className="w-4 h-4" />
+                <span>Bu Cihazdaki Verileri Buluta Kaydet</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
-      {/* Upload Modal Dialog */}
-      {isUploadModalOpen && (
-        <FileUploadArea
-          onInvoicesParsed={handleInvoicesParsed}
-          hasInvoices={invoices.length > 0}
-          isOpenModal={true}
-          onCloseModal={() => setIsUploadModalOpen(false)}
-          mizanCategories={mizanCategories}
-        />
-      )}
+      {/* Floating Offline Connectivity Indicator */}
+      <OfflineIndicator />
 
       {/* Floating Toast Notification */}
       {toastMessage && (

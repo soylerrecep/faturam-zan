@@ -1,4 +1,4 @@
-export type AppMainSection = 'fatura-tara' | 'mizan';
+export type AppMainSection = 'mizan';
 
 export interface InvoiceItem {
   id: string;
@@ -124,6 +124,8 @@ export const INITIAL_MIZAN_CATEGORIES: string[] = [
   'Lojistik & Kargo',
   'Bakım & Onarım',
   'Hammadde & Üretim',
+  'Muhtelif',
+  'Gün Sonları',
   'Genel Gider',
   'Diğer',
 ];
