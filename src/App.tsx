@@ -79,7 +79,8 @@ export default function App() {
     try {
       const saved = localStorage.getItem(STORAGE_INVOICES_KEY);
       if (saved) {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch (e) {
       console.error('Failed to load saved invoices:', e);
@@ -92,7 +93,8 @@ export default function App() {
     try {
       const saved = localStorage.getItem(STORAGE_EXCEL_KEY);
       if (saved) {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch (e) {
       console.error('Failed to load master excel rows:', e);
@@ -120,7 +122,8 @@ export default function App() {
     try {
       const saved = localStorage.getItem(STORAGE_MIZAN_MOVEMENTS_KEY);
       if (saved) {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch (e) {
       console.error('Failed to load mizan movements:', e);
