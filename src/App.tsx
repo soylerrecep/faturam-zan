@@ -608,116 +608,19 @@ export default function App() {
           return;
         }
 
-        const cloudData = cloudResult.data;
-        const cloudHasMeaningfulData =
-          cloudData.mizanStockItems.length > 0 ||
-          cloudData.mizanMovements.length > 0 ||
-          cloudData.companies.length > 1;
-
-        // If local has data and cloud has data, compare or prefer local / prompt conflict
-        if (cloudHasMeaningfulData && localHasMeaningfulData) {
-          const sameStock =
-            localData.mizanStockItems.length === cloudData.mizanStockItems.length &&
-            localData.mizanMovements.length === cloudData.mizanMovements.length &&
-            localData.companies.join('|') === cloudData.companies.join('|');
-
-          if (sameStock) {
-            localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
-            cloudMetaRef.current = cloudResult.meta;
-            setCloudHydratedUid(firebaseUser.uid);
-            setSyncStatus('synced');
-            return;
-          }
-
-          // If local has more or equal movements/stock than cloud, keep local and push to cloud!
-          if (
-            localData.mizanStockItems.length >= cloudData.mizanStockItems.length &&
-            localData.mizanMovements.length >= cloudData.mizanMovements.length
-          ) {
-            const syncedMeta = await syncWorkspaceDiffToCloud(
-              firebaseUser.uid,
-              firebaseUser,
-              localData,
-              cloudResult.meta
-            );
-            localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
-            cloudMetaRef.current = syncedMeta;
-            setCloudHydratedUid(firebaseUser.uid);
-            setSyncStatus('synced');
-            showToast('☁️ Bu cihazdaki güncel verileriniz Google hesabınıza başarıyla kaydedildi!');
-            return;
-          }
-
-          setCloudConflictModal({
-            user: firebaseUser,
-            cloudData,
-            cloudMeta: cloudResult.meta,
-            localSummaryCount:
-              localData.mizanStockItems.length + localData.mizanMovements.length,
-            cloudSummaryCount:
-              cloudData.mizanStockItems.length + cloudData.mizanMovements.length,
-          });
-          setSyncStatus('idle');
-          return;
-        }
-
-        if (cloudHasMeaningfulData && !localHasMeaningfulData) {
-          applyCloudPayloadToState(cloudData);
-          cloudMetaRef.current = cloudResult.meta;
-          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
-          setCloudHydratedUid(firebaseUser.uid);
-          setSyncStatus('synced');
-          showToast('☁️ Google hesabınızdaki tüm Mizan verileri bu cihaza yüklendi!');
-          return;
-        }
-
-        if (!cloudHasMeaningfulData) {
-          const syncedMeta = await syncWorkspaceDiffToCloud(
-            firebaseUser.uid,
-            firebaseUser,
-            localData,
-            cloudResult.meta
-          );
-          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
-          cloudMetaRef.current = syncedMeta;
-          setCloudHydratedUid(firebaseUser.uid);
-          setSyncStatus('synced');
-          showToast('☁️ Google hesabına bağlanıldı ve verileriniz eşitlendi!');
-          return;
-        }
-
-        // Check if both local and cloud already have identical data
-        const sameStock =
-          localData.mizanStockItems.length === cloudData.mizanStockItems.length &&
-          localData.mizanMovements.length === cloudData.mizanMovements.length &&
-          localData.companies.join('|') === cloudData.companies.join('|') &&
-          localData.mizanStockItems.every((st) =>
-            cloudData.mizanStockItems.some(
-              (c) =>
-                c.id === st.id &&
-                c.kalanMiktar === st.kalanMiktar &&
-                c.toplamDeger === st.toplamDeger
-            )
-          );
-
-        if (sameStock) {
-          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
-          cloudMetaRef.current = cloudResult.meta;
-          setCloudHydratedUid(firebaseUser.uid);
-          setSyncStatus('synced');
-          return;
-        }
-
-        setCloudConflictModal({
-          user: firebaseUser,
-          cloudData,
-          cloudMeta: cloudResult.meta,
-          localSummaryCount:
-            localData.mizanStockItems.length + localData.mizanMovements.length,
-          cloudSummaryCount:
-            cloudData.mizanStockItems.length + cloudData.mizanMovements.length,
-        });
-        setSyncStatus('idle');
+        // Authoritative Local-First Handshake: Always treat local data as source of truth on startup login, uploading to cloud
+        const syncedMeta = await syncWorkspaceDiffToCloud(
+          firebaseUser.uid,
+          firebaseUser,
+          localData,
+          cloudResult.meta || createEmptyCloudMeta()
+        );
+        localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+        cloudMetaRef.current = syncedMeta;
+        setCloudHydratedUid(firebaseUser.uid);
+        setSyncStatus('synced');
+        showToast('☁️ Google hesabınız ile eşitleme yapıldı ve güncel verileriniz korundu!');
+        return;
       } catch (err: any) {
         console.error('Initial cloud sync error:', err);
         setSyncStatus('error');
@@ -755,17 +658,11 @@ export default function App() {
         setMizanCategories(mergedCategories);
         setSyncStatus('synced');
       },
-      onStockUpdate: (items, hashes) => {
-        skipNextCloudUploadRef.current = true;
-        cloudMetaRef.current.stockHashes = hashes;
-        setMizanStockItems(items);
-        setSyncStatus('synced');
+      onStockUpdate: (_items, _hashes) => {
+        // Handled entirely by local state and debounced upload
       },
-      onMovementsUpdate: (movs, hashes) => {
-        skipNextCloudUploadRef.current = true;
-        cloudMetaRef.current.movementHashes = hashes;
-        setMizanMovements(movs);
-        setSyncStatus('synced');
+      onMovementsUpdate: (_movs, _hashes) => {
+        // Handled entirely by local state and debounced upload
       },
       onInvoicesUpdate: (invs, hashes) => {
         skipNextCloudUploadRef.current = true;

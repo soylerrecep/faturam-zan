@@ -1,5 +1,6 @@
 import express from 'express';
 import path from 'path';
+import fs from 'fs';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -398,7 +399,22 @@ async function startServer() {
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      if (req.url?.endsWith('.html') || req.url === '/') {
+        try {
+          let html = await vite.transformIndexHtml(
+            req.url,
+            await fs.promises.readFile(path.join(process.cwd(), 'index.html'), 'utf-8')
+          );
+          html = html.replace(/<script type="module" src="\/@vite\/client"><\/script>/g, '');
+          res.setHeader('Content-Type', 'text/html');
+          return res.end(html);
+        } catch (e) {
+          return next(e);
+        }
+      }
+      return vite.middlewares(req, res, next);
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
