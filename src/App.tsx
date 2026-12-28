@@ -35,7 +35,10 @@ import { auth } from './lib/firebase';
 import {
   CloudSnapshotMeta,
   CloudWorkspacePayload,
+  areMapsEqual,
+  arePayloadsIdentical,
   createEmptyCloudMeta,
+  extractFriendlyFirestoreError,
   fetchUserCloudState,
   signInWithGoogle,
   signOutGoogle,
@@ -68,6 +71,8 @@ const STORAGE_ACTIVE_COMPANY_KEY = 'FATURA_OCR_ACTIVE_COMPANY_V1';
 const STORAGE_YEARS_KEY = 'FATURA_OCR_YEARS_V1';
 const STORAGE_ACTIVE_YEAR_KEY = 'FATURA_OCR_ACTIVE_YEAR_V1';
 const STORAGE_CLOUD_SYNCED_UID_KEY = 'FATURA_OCR_CLOUD_SYNCED_UID_V1';
+const STORAGE_LOCAL_MODIFIED_AT_KEY = 'FATURA_OCR_LOCAL_MODIFIED_AT_V1';
+const STORAGE_LOCAL_DIRTY_KEY = 'FATURA_OCR_LOCAL_DIRTY_V1';
 
 const DEFAULT_COMPANIES = ['Varsayılan Şirket'];
 const DEFAULT_YEARS = [2024, 2025, 2026, 2027];
@@ -211,6 +216,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>('idle');
+  const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const [cloudHydratedUid, setCloudHydratedUid] = useState<string | null>(null);
   const [cloudConflictModal, setCloudConflictModal] = useState<{
     user: User;
@@ -221,7 +227,12 @@ export default function App() {
   } | null>(null);
 
   const cloudMetaRef = useRef<CloudSnapshotMeta>(createEmptyCloudMeta());
-  const skipNextCloudUploadRef = useRef<boolean>(false);
+  const isUploadingRef = useRef<boolean>(false);
+  const uploadQueuedRef = useRef<boolean>(false);
+  const pendingUploadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localDirtyVersionRef = useRef<number>(0);
+  const lastSyncedVersionRef = useRef<number>(0);
+  const didMountDataEffectRef = useRef<boolean>(false);
   const latestWorkspaceRef = useRef<CloudWorkspacePayload>({
     companies,
     activeCompany,
@@ -331,22 +342,40 @@ export default function App() {
     }
   }, [activeYear]);
 
-  // Immediate save on page unload to guarantee zero data loss
+  // Immediate save on page unload / pagehide to guarantee zero data loss
   useEffect(() => {
-    const handleBeforeUnload = () => {
+    const saveAllToLocalStorage = () => {
       try {
         localStorage.setItem(STORAGE_INVOICES_KEY, JSON.stringify(invoices));
         localStorage.setItem(STORAGE_EXCEL_KEY, JSON.stringify(masterExcelRows));
         localStorage.setItem(STORAGE_MIZAN_STOCK_KEY, JSON.stringify(mizanStockItems));
         localStorage.setItem(STORAGE_MIZAN_MOVEMENTS_KEY, JSON.stringify(mizanMovements));
         localStorage.setItem(STORAGE_MIZAN_CATEGORIES_KEY, JSON.stringify(mizanCategories));
+        localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(companies));
+        localStorage.setItem(STORAGE_ACTIVE_COMPANY_KEY, activeCompany);
+        localStorage.setItem(STORAGE_YEARS_KEY, JSON.stringify(years));
+        localStorage.setItem(STORAGE_ACTIVE_YEAR_KEY, String(activeYear));
       } catch (e) {
         console.error('Unload save error:', e);
       }
     };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [invoices, masterExcelRows, mizanStockItems, mizanMovements, mizanCategories]);
+    window.addEventListener('beforeunload', saveAllToLocalStorage);
+    window.addEventListener('pagehide', saveAllToLocalStorage);
+    return () => {
+      window.removeEventListener('beforeunload', saveAllToLocalStorage);
+      window.removeEventListener('pagehide', saveAllToLocalStorage);
+    };
+  }, [
+    invoices,
+    masterExcelRows,
+    mizanStockItems,
+    mizanMovements,
+    mizanCategories,
+    companies,
+    activeCompany,
+    years,
+    activeYear,
+  ]);
 
   // Company and Year Management Helpers
   const handleAddCompany = (companyName: string) => {
@@ -530,8 +559,6 @@ export default function App() {
   };
 
   const applyCloudPayloadToState = useCallback((cloudData: CloudWorkspacePayload) => {
-    skipNextCloudUploadRef.current = true;
-
     const mergedCategories = [...(cloudData.mizanCategories || INITIAL_MIZAN_CATEGORIES)];
     if (!mergedCategories.some((c) => turkishEqual(c, 'Muhtelif'))) {
       mergedCategories.push('Muhtelif');
@@ -568,22 +595,84 @@ export default function App() {
     setInvoices(nextInvoices);
   }, []);
 
-  // Auth Readiness & Initial Cloud Handshake
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
+  const hasUnsyncedLocalEdits = useCallback(() => {
+    return (
+      isUploadingRef.current ||
+      pendingUploadTimerRef.current !== null ||
+      localDirtyVersionRef.current > lastSyncedVersionRef.current ||
+      localStorage.getItem(STORAGE_LOCAL_DIRTY_KEY) === '1'
+    );
+  }, []);
 
-      if (!firebaseUser) {
-        cloudMetaRef.current = createEmptyCloudMeta();
-        setCloudHydratedUid(null);
-        setCloudConflictModal(null);
-        setSyncStatus('idle');
+  // Serialized Cloud Upload Queue (prevents overlapping batch commits & stale cloudMeta overwrites)
+  const flushCloudUpload = useCallback(
+    async (targetUser: User, options?: { showSuccessToast?: boolean }) => {
+      if (pendingUploadTimerRef.current) {
+        clearTimeout(pendingUploadTimerRef.current);
+        pendingUploadTimerRef.current = null;
+      }
+
+      if (isUploadingRef.current) {
+        uploadQueuedRef.current = true;
         return;
       }
 
+      isUploadingRef.current = true;
+      setSyncStatus('syncing');
+      setSyncErrorMessage(null);
+
+      try {
+        do {
+          uploadQueuedRef.current = false;
+          const versionSnapshot = localDirtyVersionRef.current;
+          const dataSnapshot = latestWorkspaceRef.current;
+          const metaSnapshot = cloudMetaRef.current;
+
+          const nextMeta = await syncWorkspaceDiffToCloud(
+            targetUser.uid,
+            targetUser,
+            dataSnapshot,
+            metaSnapshot
+          );
+          cloudMetaRef.current = nextMeta;
+          lastSyncedVersionRef.current = Math.max(
+            lastSyncedVersionRef.current,
+            versionSnapshot
+          );
+        } while (
+          uploadQueuedRef.current ||
+          localDirtyVersionRef.current > lastSyncedVersionRef.current
+        );
+
+        localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, targetUser.uid);
+        localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+        localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
+        setSyncStatus('synced');
+        setSyncErrorMessage(null);
+        if (options?.showSuccessToast) {
+          showToast('✅ Tüm verileriniz Google hesabınızla eşitlendi.');
+        }
+      } catch (err: any) {
+        const friendly = extractFriendlyFirestoreError(err);
+        console.error('Cloud upload error:', err);
+        localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '1');
+        setSyncStatus(navigator.onLine ? 'error' : 'offline');
+        setSyncErrorMessage(friendly);
+        showToast(`❌ Google eşitleme hatası: ${friendly}`);
+      } finally {
+        isUploadingRef.current = false;
+      }
+    },
+    []
+  );
+
+  // Conflict-Safe Initial Cloud Handshake (supports both fresh-device pull & unsaved-local push)
+  const runCloudHandshake = useCallback(
+    async (firebaseUser: User, showSuccessToast = true) => {
       try {
         setSyncStatus('syncing');
+        setSyncErrorMessage(null);
+
         const cloudResult = await fetchUserCloudState(firebaseUser.uid, firebaseUser);
         const localData = latestWorkspaceRef.current;
         const localHasMeaningfulData =
@@ -592,7 +681,10 @@ export default function App() {
           localData.companies.length > 1;
 
         const previouslySyncedUid = localStorage.getItem(STORAGE_CLOUD_SYNCED_UID_KEY);
+        const localDirty = localStorage.getItem(STORAGE_LOCAL_DIRTY_KEY) === '1';
+        const localModifiedAt = Number(localStorage.getItem(STORAGE_LOCAL_MODIFIED_AT_KEY)) || 0;
 
+        // 1. Brand new cloud account -> push local data up
         if (!cloudResult.hasCloudData || !cloudResult.data) {
           const syncedMeta = await syncWorkspaceDiffToCloud(
             firebaseUser.uid,
@@ -600,38 +692,153 @@ export default function App() {
             localData,
             createEmptyCloudMeta()
           );
-          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
           cloudMetaRef.current = syncedMeta;
+          lastSyncedVersionRef.current = localDirtyVersionRef.current;
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+          localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
           setCloudHydratedUid(firebaseUser.uid);
           setSyncStatus('synced');
-          showToast('☁️ Google hesabına bağlanıldı ve verileriniz buluta kaydedildi!');
+          if (showSuccessToast) {
+            showToast('☁️ Google hesabına bağlanıldı ve verileriniz buluta kaydedildi!');
+          }
           return;
         }
 
-        // Authoritative Local-First Handshake: Always treat local data as source of truth on startup login, uploading to cloud
-        const syncedMeta = await syncWorkspaceDiffToCloud(
-          firebaseUser.uid,
-          firebaseUser,
-          localData,
-          cloudResult.meta || createEmptyCloudMeta()
-        );
-        localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
-        cloudMetaRef.current = syncedMeta;
-        setCloudHydratedUid(firebaseUser.uid);
-        setSyncStatus('synced');
-        showToast('☁️ Google hesabınız ile eşitleme yapıldı ve güncel verileriniz korundu!');
-        return;
+        // 2. Local and cloud are already identical
+        if (arePayloadsIdentical(firebaseUser.uid, firebaseUser, localData, cloudResult.meta)) {
+          cloudMetaRef.current = cloudResult.meta;
+          lastSyncedVersionRef.current = localDirtyVersionRef.current;
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+          setCloudHydratedUid(firebaseUser.uid);
+          setSyncStatus('synced');
+          if (showSuccessToast) {
+            showToast('☁️ Google hesabınızla verileriniz güncel ve eşit.');
+          }
+          return;
+        }
+
+        // 3. Empty/fresh device (e.g. phone first login) -> pull from cloud
+        if (!localHasMeaningfulData && !localDirty) {
+          cloudMetaRef.current = cloudResult.meta;
+          lastSyncedVersionRef.current = localDirtyVersionRef.current;
+          applyCloudPayloadToState(cloudResult.data);
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+          localStorage.setItem(
+            STORAGE_LOCAL_MODIFIED_AT_KEY,
+            String(cloudResult.latestUpdatedAtMs || Date.now())
+          );
+          setCloudHydratedUid(firebaseUser.uid);
+          setSyncStatus('synced');
+          if (showSuccessToast) {
+            showToast('☁️ Google hesabınızdaki güncel veriler bu cihaza yüklendi!');
+          }
+          return;
+        }
+
+        // 4. Local has unsynced edits (edited offline or closed before upload finished) -> NEVER revert; upload local!
+        if (localDirty && (!previouslySyncedUid || previouslySyncedUid === firebaseUser.uid)) {
+          const syncedMeta = await syncWorkspaceDiffToCloud(
+            firebaseUser.uid,
+            firebaseUser,
+            localData,
+            cloudResult.meta
+          );
+          cloudMetaRef.current = syncedMeta;
+          lastSyncedVersionRef.current = localDirtyVersionRef.current;
+          localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, firebaseUser.uid);
+          localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+          localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
+          setCloudHydratedUid(firebaseUser.uid);
+          setSyncStatus('synced');
+          if (showSuccessToast) {
+            showToast('☁️ Son yerel değişiklikleriniz Google hesabınıza kaydedildi!');
+          }
+          return;
+        }
+
+        // 5. Same previously synced account -> compare timestamps so newer device wins
+        if (previouslySyncedUid === firebaseUser.uid) {
+          if (localModifiedAt > cloudResult.latestUpdatedAtMs + 1500) {
+            const syncedMeta = await syncWorkspaceDiffToCloud(
+              firebaseUser.uid,
+              firebaseUser,
+              localData,
+              cloudResult.meta
+            );
+            cloudMetaRef.current = syncedMeta;
+            lastSyncedVersionRef.current = localDirtyVersionRef.current;
+            localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+            localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
+            setCloudHydratedUid(firebaseUser.uid);
+            setSyncStatus('synced');
+            if (showSuccessToast) {
+              showToast('☁️ Bu cihazdaki daha güncel veriler Google hesabınıza kaydedildi!');
+            }
+          } else {
+            cloudMetaRef.current = cloudResult.meta;
+            lastSyncedVersionRef.current = localDirtyVersionRef.current;
+            applyCloudPayloadToState(cloudResult.data);
+            localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+            localStorage.setItem(
+              STORAGE_LOCAL_MODIFIED_AT_KEY,
+              String(cloudResult.latestUpdatedAtMs || Date.now())
+            );
+            setCloudHydratedUid(firebaseUser.uid);
+            setSyncStatus('synced');
+            if (showSuccessToast) {
+              showToast('☁️ Diğer cihazdaki güncel veriler Google hesabınızdan alındı!');
+            }
+          }
+          return;
+        }
+
+        // 6. Ambiguous first-time link where both cloud and this device hold different data -> ask user safely
+        setCloudConflictModal({
+          user: firebaseUser,
+          cloudData: cloudResult.data,
+          cloudMeta: cloudResult.meta,
+          localSummaryCount: localData.mizanStockItems.length,
+          cloudSummaryCount: cloudResult.data.mizanStockItems.length,
+        });
+        setSyncStatus('idle');
       } catch (err: any) {
+        const friendly = extractFriendlyFirestoreError(err);
         console.error('Initial cloud sync error:', err);
-        setSyncStatus('error');
-        showToast(
-          `❌ Bulut eşitleme hatası: ${err?.message || 'Lütfen tekrar deneyin.'}`
-        );
+        setSyncStatus(navigator.onLine ? 'error' : 'offline');
+        setSyncErrorMessage(friendly);
+        showToast(`❌ Bulut eşitleme hatası: ${friendly}`);
       }
+    },
+    [applyCloudPayloadToState]
+  );
+
+  // Auth Readiness & Initial Cloud Handshake
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+
+      if (!firebaseUser) {
+        if (pendingUploadTimerRef.current) {
+          clearTimeout(pendingUploadTimerRef.current);
+          pendingUploadTimerRef.current = null;
+        }
+        cloudMetaRef.current = createEmptyCloudMeta();
+        setCloudHydratedUid(null);
+        setCloudConflictModal(null);
+        setSyncStatus('idle');
+        setSyncErrorMessage(null);
+        return;
+      }
+
+      await runCloudHandshake(firebaseUser, true);
     });
 
     return () => unsubscribe();
-  }, [applyCloudPayloadToState]);
+  }, [runCloudHandshake]);
 
   // Live Cross-Device Cloud Listener (gated on authReady + user + completed handshake)
   useEffect(() => {
@@ -639,9 +846,14 @@ export default function App() {
 
     const unsubscribe = subscribeToUserCloudState(user.uid, user, {
       onWorkspaceUpdate: (ws, wsHash) => {
+        if (hasUnsyncedLocalEdits()) return;
         if (wsHash === cloudMetaRef.current.workspaceHash) return;
-        skipNextCloudUploadRef.current = true;
-        cloudMetaRef.current.workspaceHash = wsHash;
+
+        cloudMetaRef.current = {
+          ...cloudMetaRef.current,
+          existsWorkspace: true,
+          workspaceHash: wsHash,
+        };
 
         const mergedCategories = [...(ws.mizanCategories || INITIAL_MIZAN_CATEGORIES)];
         if (!mergedCategories.some((c) => turkishEqual(c, 'Muhtelif'))) {
@@ -656,57 +868,95 @@ export default function App() {
         setYears(ws.years);
         setActiveYear(ws.activeYear);
         setMizanCategories(mergedCategories);
+        localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
         setSyncStatus('synced');
       },
-      onStockUpdate: (_items, _hashes) => {
-        // Handled entirely by local state and debounced upload
+      onStockUpdate: (items, hashes) => {
+        if (hasUnsyncedLocalEdits()) return;
+        if (areMapsEqual(hashes, cloudMetaRef.current.stockHashes)) return;
+
+        cloudMetaRef.current = {
+          ...cloudMetaRef.current,
+          stockHashes: hashes,
+        };
+        setMizanStockItems(items);
+        localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
+        setSyncStatus('synced');
       },
-      onMovementsUpdate: (_movs, _hashes) => {
-        // Handled entirely by local state and debounced upload
+      onMovementsUpdate: (movs, hashes) => {
+        if (hasUnsyncedLocalEdits()) return;
+        if (areMapsEqual(hashes, cloudMetaRef.current.movementHashes)) return;
+
+        cloudMetaRef.current = {
+          ...cloudMetaRef.current,
+          movementHashes: hashes,
+        };
+        setMizanMovements(movs);
+        localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
+        setSyncStatus('synced');
       },
       onInvoicesUpdate: (invs, hashes) => {
-        skipNextCloudUploadRef.current = true;
-        cloudMetaRef.current.invoiceHashes = hashes;
+        if (hasUnsyncedLocalEdits()) return;
+        if (areMapsEqual(hashes, cloudMetaRef.current.invoiceHashes)) return;
+
+        cloudMetaRef.current = {
+          ...cloudMetaRef.current,
+          invoiceHashes: hashes,
+        };
         setInvoices(invs);
+        localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
         setSyncStatus('synced');
       },
       onError: (err) => {
+        const friendly = extractFriendlyFirestoreError(err);
         console.error('Live cloud sync listener error:', err);
-        setSyncStatus('error');
+        setSyncStatus(navigator.onLine ? 'error' : 'offline');
+        setSyncErrorMessage(friendly);
       },
     });
 
     return unsubscribe;
-  }, [authReady, user, cloudHydratedUid]);
+  }, [authReady, user, cloudHydratedUid, hasUnsyncedLocalEdits]);
 
-  // Debounced Diff-Based Cloud Save on Local Changes
+  // Track Local Changes & Schedule Serialized Diff-Based Cloud Save
   useEffect(() => {
-    if (!authReady || !user?.uid || cloudHydratedUid !== user.uid) return;
-
-    if (skipNextCloudUploadRef.current) {
-      skipNextCloudUploadRef.current = false;
+    if (!didMountDataEffectRef.current) {
+      didMountDataEffectRef.current = true;
       return;
     }
 
-    setSyncStatus('syncing');
-    const timer = setTimeout(async () => {
-      try {
-        const nextMeta = await syncWorkspaceDiffToCloud(
-          user.uid,
-          user,
-          latestWorkspaceRef.current,
-          cloudMetaRef.current
-        );
-        cloudMetaRef.current = nextMeta;
-        setSyncStatus('synced');
-      } catch (err: any) {
-        console.error('Debounced cloud sync error:', err);
-        setSyncStatus('error');
-        showToast('❌ Buluta kaydedilirken hata oluştu.');
+    const now = Date.now();
+    // If signed in and hydrated, compare hashes against cloudMetaRef so remote snapshots never trigger uploads
+    if (authReady && user?.uid && cloudHydratedUid === user.uid) {
+      if (arePayloadsIdentical(user.uid, user, latestWorkspaceRef.current, cloudMetaRef.current)) {
+        return;
       }
-    }, 1200);
 
-    return () => clearTimeout(timer);
+      localDirtyVersionRef.current += 1;
+      localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(now));
+      localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '1');
+      setSyncStatus('syncing');
+
+      if (pendingUploadTimerRef.current) {
+        clearTimeout(pendingUploadTimerRef.current);
+      }
+      pendingUploadTimerRef.current = setTimeout(() => {
+        pendingUploadTimerRef.current = null;
+        void flushCloudUpload(user);
+      }, 450);
+
+      return () => {
+        if (pendingUploadTimerRef.current) {
+          clearTimeout(pendingUploadTimerRef.current);
+          pendingUploadTimerRef.current = null;
+        }
+      };
+    }
+
+    // Even before login / while handshake runs, record local modification time & dirty state
+    localDirtyVersionRef.current += 1;
+    localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(now));
+    localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '1');
   }, [
     authReady,
     user,
@@ -719,7 +969,38 @@ export default function App() {
     mizanStockItems,
     mizanMovements,
     invoices,
+    flushCloudUpload,
   ]);
+
+  // Flush immediately when hiding tab or regaining internet connection
+  useEffect(() => {
+    if (!authReady || !user?.uid) return;
+
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === 'hidden' &&
+        cloudHydratedUid === user.uid &&
+        hasUnsyncedLocalEdits()
+      ) {
+        void flushCloudUpload(user);
+      }
+    };
+
+    const handleOnline = () => {
+      if (cloudHydratedUid !== user.uid) {
+        void runCloudHandshake(user, false);
+      } else if (hasUnsyncedLocalEdits()) {
+        void flushCloudUpload(user, false);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [authReady, user, cloudHydratedUid, flushCloudUpload, runCloudHandshake, hasUnsyncedLocalEdits]);
 
   const handleGoogleSignIn = async () => {
     try {
@@ -743,33 +1024,25 @@ export default function App() {
 
   const handleManualSyncNow = async () => {
     if (!user) return;
-    try {
-      setSyncStatus('syncing');
-      const nextMeta = await syncWorkspaceDiffToCloud(
-        user.uid,
-        user,
-        latestWorkspaceRef.current,
-        cloudMetaRef.current
-      );
-      localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, user.uid);
-      cloudMetaRef.current = nextMeta;
-      setSyncStatus('synced');
-      showToast('✅ Tüm verileriniz Google hesabınızla eşitlendi.');
-    } catch (err: any) {
-      console.error('Manual sync error:', err);
-      setSyncStatus('error');
-      showToast(`❌ Eşitleme hatası: ${err?.message || 'Bilinmeyen hata'}`);
+    if (cloudHydratedUid !== user.uid) {
+      await runCloudHandshake(user, true);
+      return;
     }
+    await flushCloudUpload(user, true);
   };
 
   const handleResolveConflictUseCloud = () => {
     if (!cloudConflictModal) return;
+    cloudMetaRef.current = cloudConflictModal.cloudMeta;
+    lastSyncedVersionRef.current = localDirtyVersionRef.current;
     applyCloudPayloadToState(cloudConflictModal.cloudData);
     localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, cloudConflictModal.user.uid);
-    cloudMetaRef.current = cloudConflictModal.cloudMeta;
+    localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+    localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
     setCloudHydratedUid(cloudConflictModal.user.uid);
     setCloudConflictModal(null);
     setSyncStatus('synced');
+    setSyncErrorMessage(null);
     showToast('☁️ Google hesabınızdaki veriler bu cihaza başarıyla yüklendi!');
   };
 
@@ -779,21 +1052,27 @@ export default function App() {
     setCloudConflictModal(null);
     try {
       setSyncStatus('syncing');
+      setSyncErrorMessage(null);
       const nextMeta = await syncWorkspaceDiffToCloud(
         targetUser.uid,
         targetUser,
         latestWorkspaceRef.current,
         cloudMeta
       );
-      localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, targetUser.uid);
       cloudMetaRef.current = nextMeta;
+      lastSyncedVersionRef.current = localDirtyVersionRef.current;
+      localStorage.setItem(STORAGE_CLOUD_SYNCED_UID_KEY, targetUser.uid);
+      localStorage.setItem(STORAGE_LOCAL_DIRTY_KEY, '0');
+      localStorage.setItem(STORAGE_LOCAL_MODIFIED_AT_KEY, String(Date.now()));
       setCloudHydratedUid(targetUser.uid);
       setSyncStatus('synced');
       showToast('☁️ Bu cihazdaki veriler Google hesabınıza kaydedildi!');
     } catch (err: any) {
+      const friendly = extractFriendlyFirestoreError(err);
       console.error('Conflict local upload error:', err);
       setSyncStatus('error');
-      showToast(`❌ Yükleme hatası: ${err?.message || 'Bilinmeyen hata'}`);
+      setSyncErrorMessage(friendly);
+      showToast(`❌ Yükleme hatası: ${friendly}`);
     }
   };
 
@@ -1417,17 +1696,61 @@ export default function App() {
   };
 
   const handleUpdateMizanStockItem = (id: string, updatedFields: Partial<MizanStockItem>) => {
+    const today = new Date().toISOString().slice(0, 10);
     setMizanStockItems((prev) =>
       prev.map((item) => {
         if (item.id === id) {
           const updated = { ...item, ...updatedFields };
-          const kMiktar = updated.kalanMiktar !== undefined ? Number(updated.kalanMiktar) : Number(item.kalanMiktar) || 0;
-          const oFiyat = updated.ortalamaBirimFiyat !== undefined ? Number(updated.ortalamaBirimFiyat) : Number(item.ortalamaBirimFiyat) || 0;
-          const kdv = updated.kdvOrani !== undefined ? Number(updated.kdvOrani) : (item.kdvOrani ?? 20);
-          
+          const prevKalan = Number.isFinite(Number(item.kalanMiktar))
+            ? Number(item.kalanMiktar)
+            : 0;
+          const kMiktar =
+            updatedFields.kalanMiktar !== undefined &&
+            Number.isFinite(Number(updatedFields.kalanMiktar))
+              ? Number(updatedFields.kalanMiktar)
+              : prevKalan;
+          const oFiyat =
+            updatedFields.ortalamaBirimFiyat !== undefined &&
+            Number.isFinite(Number(updatedFields.ortalamaBirimFiyat))
+              ? Number(updatedFields.ortalamaBirimFiyat)
+              : Number(item.ortalamaBirimFiyat) || 0;
+          const kdv =
+            updatedFields.kdvOrani !== undefined &&
+            Number.isFinite(Number(updatedFields.kdvOrani))
+              ? Number(updatedFields.kdvOrani)
+              : item.kdvOrani ?? 20;
+
+          // Keep toplamGiris - toplamCikis strictly synchronized with the edited kalanMiktar
+          let nextGiris = Number.isFinite(Number(item.toplamGiris))
+            ? Number(item.toplamGiris)
+            : 0;
+          let nextCikis = Number.isFinite(Number(item.toplamCikis))
+            ? Number(item.toplamCikis)
+            : 0;
+          const delta = kMiktar - prevKalan;
+          if (Math.abs(delta) > 1e-6) {
+            if (delta > 0) {
+              nextGiris = Number((nextGiris + delta).toFixed(4));
+            } else {
+              nextCikis = Number((nextCikis + Math.abs(delta)).toFixed(4));
+            }
+          } else {
+            const imbalance = kMiktar - (nextGiris - nextCikis);
+            if (Math.abs(imbalance) > 1e-6) {
+              if (imbalance > 0) {
+                nextGiris = Number((nextGiris + imbalance).toFixed(4));
+              } else {
+                nextCikis = Number((nextCikis + Math.abs(imbalance)).toFixed(4));
+              }
+            }
+          }
+
+          updated.toplamGiris = nextGiris;
+          updated.toplamCikis = nextCikis;
           updated.kalanMiktar = kMiktar;
           updated.ortalamaBirimFiyat = oFiyat;
           updated.kdvOrani = kdv;
+          updated.sonIslemTarihi = today;
           const values = calculateMizanItemValues(kMiktar, oFiyat, kdv);
           updated.toplamDeger = values.toplamDeger;
           updated.toplamKdvTutari = values.toplamKdvTutari;
@@ -1708,6 +2031,7 @@ export default function App() {
         user={user}
         authReady={authReady}
         syncStatus={syncStatus}
+        syncErrorMessage={syncErrorMessage}
         onGoogleSignIn={handleGoogleSignIn}
         onGoogleSignOut={handleGoogleSignOut}
         onManualSyncNow={handleManualSyncNow}

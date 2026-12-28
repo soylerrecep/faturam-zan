@@ -57,6 +57,7 @@ export interface CloudFetchResult {
   hasCloudData: boolean;
   data: CloudWorkspacePayload | null;
   meta: CloudSnapshotMeta;
+  latestUpdatedAtMs: number;
 }
 
 export function createEmptyCloudMeta(): CloudSnapshotMeta {
@@ -67,6 +68,113 @@ export function createEmptyCloudMeta(): CloudSnapshotMeta {
     movementHashes: new Map(),
     invoiceHashes: new Map(),
   };
+}
+
+function getDocTimestampMs(data: DocumentData | undefined): number {
+  if (!data) return 0;
+  const ts = data.updatedAt ?? data.createdAt;
+  if (!ts) return 0;
+  if (typeof ts.toMillis === 'function') {
+    const ms = ts.toMillis();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof ts.seconds === 'number') {
+    return ts.seconds * 1000 + Math.floor((ts.nanoseconds || 0) / 1e6);
+  }
+  return 0;
+}
+
+export function extractFriendlyFirestoreError(err: unknown): string {
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  let innerMsg = rawMessage;
+  let path = '';
+  try {
+    const parsed = JSON.parse(rawMessage);
+    if (parsed && typeof parsed === 'object') {
+      innerMsg = String(parsed.error || rawMessage);
+      path = parsed.path ? ` (${parsed.path})` : '';
+    }
+  } catch {
+    // plain error message
+  }
+
+  const lower = innerMsg.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return `Yazma/okuma izni reddedildi. Google hesabınızın e-postası doğrulanmış olmalıdır${path}.`;
+  }
+  if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
+    return 'İnternet bağlantısı kurulamadı. Değişiklikleriniz bu cihazda saklandı ve bağlantı gelince tekrar eşitlenecek.';
+  }
+  if (lower.includes('resource-exhausted') || lower.includes('quota')) {
+    return 'Google bulut kotası geçici olarak doldu. Verileriniz bu cihazda güvenle saklanıyor.';
+  }
+  if (lower.includes('unauthenticated')) {
+    return 'Google oturumunuz sona ermiş. Lütfen tekrar giriş yapın.';
+  }
+  if (lower.includes('not-found')) {
+    return `Bulutta beklenen kayıt bulunamadı${path}. Lütfen tekrar eşitlemeyi deneyin.`;
+  }
+  if (lower.includes('failed-precondition')) {
+    return 'Bulut veritabanı ön koşul hatası oluştu. Lütfen sayfayı yenileyip tekrar deneyin.';
+  }
+  return innerMsg || 'Bilinmeyen bulut eşitleme hatası.';
+}
+
+export function areMapsEqual(a: Map<string, string>, b: Map<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a.entries()) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+export function computeWorkspaceHashes(
+  uid: string,
+  user: User,
+  payload: CloudWorkspacePayload
+): Pick<CloudSnapshotMeta, 'workspaceHash' | 'stockHashes' | 'movementHashes' | 'invoiceHashes'> {
+  const workspaceHash = stableHash(buildWorkspaceFields(uid, user, payload));
+
+  const stockHashes = new Map<string, string>();
+  for (const item of payload.mizanStockItems) {
+    const built = buildStockFields(uid, item);
+    if (!stockHashes.has(built.id)) {
+      stockHashes.set(built.id, stableHash(built.updatable));
+    }
+  }
+
+  const movementHashes = new Map<string, string>();
+  for (const mov of payload.mizanMovements) {
+    const built = buildMovementFields(uid, mov);
+    if (!movementHashes.has(built.id)) {
+      movementHashes.set(built.id, stableHash(built.updatable));
+    }
+  }
+
+  const invoiceHashes = new Map<string, string>();
+  for (const inv of payload.invoices) {
+    const built = buildIssuedInvoiceFields(uid, inv);
+    if (!invoiceHashes.has(built.id)) {
+      invoiceHashes.set(built.id, stableHash(built.updatable));
+    }
+  }
+
+  return { workspaceHash, stockHashes, movementHashes, invoiceHashes };
+}
+
+export function arePayloadsIdentical(
+  uid: string,
+  user: User,
+  localData: CloudWorkspacePayload,
+  cloudMeta: CloudSnapshotMeta
+): boolean {
+  const localHashes = computeWorkspaceHashes(uid, user, localData);
+  return (
+    localHashes.workspaceHash === cloudMeta.workspaceHash &&
+    areMapsEqual(localHashes.stockHashes, cloudMeta.stockHashes) &&
+    areMapsEqual(localHashes.movementHashes, cloudMeta.movementHashes) &&
+    areMapsEqual(localHashes.invoiceHashes, cloudMeta.invoiceHashes)
+  );
 }
 
 export async function signInWithGoogle(): Promise<User | null> {
@@ -379,10 +487,12 @@ export async function fetchUserCloudState(
       hasCloudData: false,
       data: null,
       meta: createEmptyCloudMeta(),
+      latestUpdatedAtMs: 0,
     };
   }
 
   const wsData = workspaceSnap.data();
+  let latestUpdatedAtMs = getDocTimestampMs(wsData);
 
   const stockPath = `users/${uid}/stockItems`;
   const movPath = `users/${uid}/movements`;
@@ -416,7 +526,9 @@ export async function fetchUserCloudState(
   const mizanStockItems: MizanStockItem[] = [];
   const stockHashes = new Map<string, string>();
   stockSnap.forEach((d) => {
-    const item = docToStockItem(d.id, d.data());
+    const raw = d.data();
+    latestUpdatedAtMs = Math.max(latestUpdatedAtMs, getDocTimestampMs(raw));
+    const item = docToStockItem(d.id, raw);
     mizanStockItems.push(item);
     stockHashes.set(d.id, stableHash(buildStockFields(uid, item).updatable));
   });
@@ -424,7 +536,9 @@ export async function fetchUserCloudState(
   const mizanMovements: MizanMovement[] = [];
   const movementHashes = new Map<string, string>();
   movSnap.forEach((d) => {
-    const mov = docToMovement(d.id, d.data());
+    const raw = d.data();
+    latestUpdatedAtMs = Math.max(latestUpdatedAtMs, getDocTimestampMs(raw));
+    const mov = docToMovement(d.id, raw);
     mizanMovements.push(mov);
     movementHashes.set(d.id, stableHash(buildMovementFields(uid, mov).updatable));
   });
@@ -432,7 +546,9 @@ export async function fetchUserCloudState(
   const invoices: ProcessedInvoice[] = [];
   const invoiceHashes = new Map<string, string>();
   invSnap.forEach((d) => {
-    const inv = docToInvoice(d.id, d.data());
+    const raw = d.data();
+    latestUpdatedAtMs = Math.max(latestUpdatedAtMs, getDocTimestampMs(raw));
+    const inv = docToInvoice(d.id, raw);
     invoices.push(inv);
     invoiceHashes.set(d.id, stableHash(buildIssuedInvoiceFields(uid, inv).updatable));
   });
@@ -469,6 +585,7 @@ export async function fetchUserCloudState(
       movementHashes,
       invoiceHashes,
     },
+    latestUpdatedAtMs,
   };
 }
 
@@ -486,11 +603,15 @@ export async function syncWorkspaceDiffToCloud(
     path: string;
     ref: ReturnType<typeof doc>;
     data?: Record<string, unknown>;
+    createFallbackData?: Record<string, unknown>;
+    collectionKind: 'workspace' | 'stock' | 'movement' | 'invoice';
+    docId?: string;
+    hash?: string;
   }
 
   const ops: BatchOp[] = [];
-  const nextMeta: CloudSnapshotMeta = {
-    existsWorkspace: true,
+  const committedMeta: CloudSnapshotMeta = {
+    existsWorkspace: cloudMeta.existsWorkspace,
     workspaceHash: cloudMeta.workspaceHash,
     stockHashes: new Map(cloudMeta.stockHashes),
     movementHashes: new Map(cloudMeta.movementHashes),
@@ -500,19 +621,22 @@ export async function syncWorkspaceDiffToCloud(
   // 1. Workspace root document (must be first so Master Gate passes for subcollections)
   const wsUpdatable = buildWorkspaceFields(uid, user, localData);
   const wsHash = stableHash(wsUpdatable);
+  const wsCreateData = {
+    ownerUid: uid,
+    ...wsUpdatable,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
   if (!cloudMeta.existsWorkspace) {
     ops.push({
       type: 'set',
       path: `users/${uid}`,
       ref: doc(db, 'users', uid),
-      data: {
-        ownerUid: uid,
-        ...wsUpdatable,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
+      data: wsCreateData,
+      createFallbackData: wsCreateData,
+      collectionKind: 'workspace',
+      hash: wsHash,
     });
-    nextMeta.workspaceHash = wsHash;
   } else if (wsHash !== cloudMeta.workspaceHash) {
     ops.push({
       type: 'update',
@@ -522,8 +646,10 @@ export async function syncWorkspaceDiffToCloud(
         ...wsUpdatable,
         updatedAt: serverTimestamp(),
       },
+      createFallbackData: wsCreateData,
+      collectionKind: 'workspace',
+      hash: wsHash,
     });
-    nextMeta.workspaceHash = wsHash;
   }
 
   // 2. Stock Items diff
@@ -535,20 +661,24 @@ export async function syncWorkspaceDiffToCloud(
 
     const hash = stableHash(built.updatable);
     const prevHash = cloudMeta.stockHashes.get(built.id);
+    const createData = {
+      id: built.id,
+      ownerUid: built.ownerUid,
+      ...built.updatable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
     if (!prevHash) {
       ops.push({
         type: 'set',
         path: `users/${uid}/stockItems/${built.id}`,
         ref: doc(db, 'users', uid, 'stockItems', built.id),
-        data: {
-          id: built.id,
-          ownerUid: built.ownerUid,
-          ...built.updatable,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
+        data: createData,
+        createFallbackData: createData,
+        collectionKind: 'stock',
+        docId: built.id,
+        hash,
       });
-      nextMeta.stockHashes.set(built.id, hash);
     } else if (prevHash !== hash) {
       ops.push({
         type: 'update',
@@ -558,8 +688,11 @@ export async function syncWorkspaceDiffToCloud(
           ...built.updatable,
           updatedAt: serverTimestamp(),
         },
+        createFallbackData: createData,
+        collectionKind: 'stock',
+        docId: built.id,
+        hash,
       });
-      nextMeta.stockHashes.set(built.id, hash);
     }
   }
   for (const oldId of cloudMeta.stockHashes.keys()) {
@@ -568,8 +701,9 @@ export async function syncWorkspaceDiffToCloud(
         type: 'delete',
         path: `users/${uid}/stockItems/${oldId}`,
         ref: doc(db, 'users', uid, 'stockItems', oldId),
+        collectionKind: 'stock',
+        docId: oldId,
       });
-      nextMeta.stockHashes.delete(oldId);
     }
   }
 
@@ -582,20 +716,24 @@ export async function syncWorkspaceDiffToCloud(
 
     const hash = stableHash(built.updatable);
     const prevHash = cloudMeta.movementHashes.get(built.id);
+    const createData = {
+      id: built.id,
+      ownerUid: built.ownerUid,
+      ...built.updatable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
     if (!prevHash) {
       ops.push({
         type: 'set',
         path: `users/${uid}/movements/${built.id}`,
         ref: doc(db, 'users', uid, 'movements', built.id),
-        data: {
-          id: built.id,
-          ownerUid: built.ownerUid,
-          ...built.updatable,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
+        data: createData,
+        createFallbackData: createData,
+        collectionKind: 'movement',
+        docId: built.id,
+        hash,
       });
-      nextMeta.movementHashes.set(built.id, hash);
     } else if (prevHash !== hash) {
       ops.push({
         type: 'update',
@@ -605,8 +743,11 @@ export async function syncWorkspaceDiffToCloud(
           ...built.updatable,
           updatedAt: serverTimestamp(),
         },
+        createFallbackData: createData,
+        collectionKind: 'movement',
+        docId: built.id,
+        hash,
       });
-      nextMeta.movementHashes.set(built.id, hash);
     }
   }
   for (const oldId of cloudMeta.movementHashes.keys()) {
@@ -615,8 +756,9 @@ export async function syncWorkspaceDiffToCloud(
         type: 'delete',
         path: `users/${uid}/movements/${oldId}`,
         ref: doc(db, 'users', uid, 'movements', oldId),
+        collectionKind: 'movement',
+        docId: oldId,
       });
-      nextMeta.movementHashes.delete(oldId);
     }
   }
 
@@ -629,20 +771,24 @@ export async function syncWorkspaceDiffToCloud(
 
     const hash = stableHash(built.updatable);
     const prevHash = cloudMeta.invoiceHashes.get(built.id);
+    const createData = {
+      id: built.id,
+      ownerUid: built.ownerUid,
+      ...built.updatable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
     if (!prevHash) {
       ops.push({
         type: 'set',
         path: `users/${uid}/issuedInvoices/${built.id}`,
         ref: doc(db, 'users', uid, 'issuedInvoices', built.id),
-        data: {
-          id: built.id,
-          ownerUid: built.ownerUid,
-          ...built.updatable,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
+        data: createData,
+        createFallbackData: createData,
+        collectionKind: 'invoice',
+        docId: built.id,
+        hash,
       });
-      nextMeta.invoiceHashes.set(built.id, hash);
     } else if (prevHash !== hash) {
       ops.push({
         type: 'update',
@@ -652,8 +798,11 @@ export async function syncWorkspaceDiffToCloud(
           ...built.updatable,
           updatedAt: serverTimestamp(),
         },
+        createFallbackData: createData,
+        collectionKind: 'invoice',
+        docId: built.id,
+        hash,
       });
-      nextMeta.invoiceHashes.set(built.id, hash);
     }
   }
   for (const oldId of cloudMeta.invoiceHashes.keys()) {
@@ -662,19 +811,35 @@ export async function syncWorkspaceDiffToCloud(
         type: 'delete',
         path: `users/${uid}/issuedInvoices/${oldId}`,
         ref: doc(db, 'users', uid, 'issuedInvoices', oldId),
+        collectionKind: 'invoice',
+        docId: oldId,
       });
-      nextMeta.invoiceHashes.delete(oldId);
     }
   }
 
   if (ops.length === 0) {
-    return nextMeta;
+    return committedMeta;
   }
 
-  // Commit in chunks of <= 400 ops (Firestore batch limit is 500)
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-    const chunk = ops.slice(i, i + CHUNK_SIZE);
+  const applyCommittedOps = (committedOps: BatchOp[]) => {
+    for (const op of committedOps) {
+      if (op.collectionKind === 'workspace') {
+        committedMeta.existsWorkspace = true;
+        if (op.hash !== undefined) committedMeta.workspaceHash = op.hash;
+      } else if (op.collectionKind === 'stock' && op.docId) {
+        if (op.type === 'delete') committedMeta.stockHashes.delete(op.docId);
+        else if (op.hash !== undefined) committedMeta.stockHashes.set(op.docId, op.hash);
+      } else if (op.collectionKind === 'movement' && op.docId) {
+        if (op.type === 'delete') committedMeta.movementHashes.delete(op.docId);
+        else if (op.hash !== undefined) committedMeta.movementHashes.set(op.docId, op.hash);
+      } else if (op.collectionKind === 'invoice' && op.docId) {
+        if (op.type === 'delete') committedMeta.invoiceHashes.delete(op.docId);
+        else if (op.hash !== undefined) committedMeta.invoiceHashes.set(op.docId, op.hash);
+      }
+    }
+  };
+
+  const commitChunk = async (chunk: BatchOp[]) => {
     const batch = writeBatch(db);
     for (const op of chunk) {
       if (op.type === 'set' && op.data) {
@@ -685,14 +850,58 @@ export async function syncWorkspaceDiffToCloud(
         batch.delete(op.ref);
       }
     }
+    await batch.commit();
+  };
+
+  // Commit in chunks of <= 400 ops (Firestore batch limit is 500)
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const chunk = ops.slice(i, i + CHUNK_SIZE);
     try {
-      await batch.commit();
-    } catch (error) {
+      await commitChunk(chunk);
+      applyCommittedOps(chunk);
+    } catch (error: any) {
+      const code = String(error?.code || '').toLowerCase();
+      const message = String(error?.message || '').toLowerCase();
+      // Self-heal stale metadata: if any updated doc vanished remotely, convert missing updates to sets
+      if (code === 'not-found' || message.includes('no document to update') || message.includes('not-found')) {
+        const repairedOps: BatchOp[] = [];
+        for (const op of chunk) {
+          if (op.type === 'update' && op.createFallbackData) {
+            const snap = await getDoc(op.ref);
+            if (!snap.exists()) {
+              repairedOps.push({ ...op, type: 'set', data: op.createFallbackData });
+            } else {
+              repairedOps.push(op);
+            }
+          } else if (op.type === 'delete') {
+            const snap = await getDoc(op.ref);
+            if (snap.exists()) {
+              repairedOps.push(op);
+            }
+          } else {
+            repairedOps.push(op);
+          }
+        }
+        try {
+          if (repairedOps.length > 0) {
+            // Ensure workspace doc create comes first if recreated
+            repairedOps.sort((a, b) =>
+              a.collectionKind === 'workspace' ? -1 : b.collectionKind === 'workspace' ? 1 : 0
+            );
+            await commitChunk(repairedOps);
+          }
+          applyCommittedOps(chunk);
+          continue;
+        } catch (retryError) {
+          handleFirestoreError(retryError, OperationType.WRITE, chunk[0]?.path || `users/${uid}`);
+        }
+      }
       handleFirestoreError(error, OperationType.WRITE, chunk[0]?.path || `users/${uid}`);
     }
   }
 
-  return nextMeta;
+  return committedMeta;
 }
 
 // =============================================================================
@@ -725,7 +934,7 @@ export function subscribeToUserCloudState(
   const unsubWs = onSnapshot(
     doc(db, 'users', uid),
     (snap) => {
-      if (snap.metadata.hasPendingWrites || !snap.exists()) return;
+      if (snap.metadata.hasPendingWrites || snap.metadata.fromCache || !snap.exists()) return;
       const d = snap.data();
       const ws = {
         companies:
@@ -755,7 +964,7 @@ export function subscribeToUserCloudState(
   const unsubStock = onSnapshot(
     query(collection(db, stockPath), where('ownerUid', '==', uid), limit(5000)),
     (snap) => {
-      if (snap.metadata.hasPendingWrites) return;
+      if (snap.metadata.hasPendingWrites || snap.metadata.fromCache) return;
       const items: MizanStockItem[] = [];
       const hashes = new Map<string, string>();
       snap.forEach((d) => {
@@ -777,7 +986,7 @@ export function subscribeToUserCloudState(
   const unsubMov = onSnapshot(
     query(collection(db, movPath), where('ownerUid', '==', uid), limit(5000)),
     (snap) => {
-      if (snap.metadata.hasPendingWrites) return;
+      if (snap.metadata.hasPendingWrites || snap.metadata.fromCache) return;
       const movs: MizanMovement[] = [];
       const hashes = new Map<string, string>();
       snap.forEach((d) => {
@@ -799,7 +1008,7 @@ export function subscribeToUserCloudState(
   const unsubInv = onSnapshot(
     query(collection(db, invPath), where('ownerUid', '==', uid), limit(1000)),
     (snap) => {
-      if (snap.metadata.hasPendingWrites) return;
+      if (snap.metadata.hasPendingWrites || snap.metadata.fromCache) return;
       const invs: ProcessedInvoice[] = [];
       const hashes = new Map<string, string>();
       snap.forEach((d) => {

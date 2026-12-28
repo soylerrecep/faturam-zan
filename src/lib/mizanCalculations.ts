@@ -73,11 +73,36 @@ export function calculateMizanItemValues(
  * Stok kalemini doğrular ve olası bozuk sayısal değerleri düzeltir (Self-healing).
  */
 export function sanitizeStockItem(item: MizanStockItem): MizanStockItem {
-  const toplamGiris = Number(item.toplamGiris) || 0;
-  const toplamCikis = Number(item.toplamCikis) || 0;
-  const kalanMiktar = toplamGiris - toplamCikis;
-  const ortalamaBirimFiyat = Number(item.ortalamaBirimFiyat) || 0;
-  const kdvOrani = item.kdvOrani !== undefined ? Number(item.kdvOrani) : 20;
+  let toplamGiris = Number.isFinite(Number(item.toplamGiris)) ? Number(item.toplamGiris) : 0;
+  let toplamCikis = Number.isFinite(Number(item.toplamCikis)) ? Number(item.toplamCikis) : 0;
+  const rawKalan = item.kalanMiktar;
+  const hasValidKalan =
+    rawKalan !== undefined &&
+    rawKalan !== null &&
+    String(rawKalan).trim() !== '' &&
+    Number.isFinite(Number(rawKalan));
+
+  const kalanMiktar = hasValidKalan ? Number(rawKalan) : Number((toplamGiris - toplamCikis).toFixed(4));
+
+  // Keep toplamGiris - toplamCikis consistent with kalanMiktar without EVER reverting an edited kalanMiktar
+  const diff = kalanMiktar - (toplamGiris - toplamCikis);
+  if (Math.abs(diff) > 1e-6) {
+    if (diff > 0) {
+      toplamGiris = Number((toplamGiris + diff).toFixed(4));
+    } else {
+      toplamCikis = Number((toplamCikis + Math.abs(diff)).toFixed(4));
+    }
+  }
+
+  const ortalamaBirimFiyat = Number.isFinite(Number(item.ortalamaBirimFiyat))
+    ? Number(item.ortalamaBirimFiyat)
+    : 0;
+  const kdvOrani =
+    item.kdvOrani !== undefined &&
+    item.kdvOrani !== null &&
+    Number.isFinite(Number(item.kdvOrani))
+      ? Number(item.kdvOrani)
+      : 20;
 
   const { toplamDeger, toplamKdvTutari, toplamKdvDahilDeger } = calculateMizanItemValues(
     kalanMiktar,

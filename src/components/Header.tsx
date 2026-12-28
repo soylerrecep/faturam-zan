@@ -23,6 +23,7 @@ interface HeaderProps {
   user: User | null;
   authReady: boolean;
   syncStatus: CloudSyncStatus;
+  syncErrorMessage?: string | null;
   onGoogleSignIn: () => void;
   onGoogleSignOut: () => void;
   onManualSyncNow: () => void;
@@ -35,6 +36,7 @@ export const Header: React.FC<HeaderProps> = ({
   user,
   authReady,
   syncStatus,
+  syncErrorMessage,
   onGoogleSignIn,
   onGoogleSignOut,
   onManualSyncNow,
@@ -118,7 +120,10 @@ export const Header: React.FC<HeaderProps> = ({
                     </span>
                   )}
                   {syncStatus === 'error' && (
-                    <span className="text-red-600 flex items-center gap-0.5">
+                    <span
+                      className="text-red-600 flex items-center gap-0.5"
+                      title={syncErrorMessage || 'Google eşitleme hatası oluştu'}
+                    >
                       <AlertCircle className="w-2.5 h-2.5" />
                       Eşitleme Hatası
                     </span>
