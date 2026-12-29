@@ -63,8 +63,16 @@ interface MizanViewProps {
   years?: number[];
   activeYear?: number;
   onSelectYear?: (year: number) => void;
-  onAddYear?: (year: number) => void;
-  onTransferPreviousYearBalances?: () => void;
+  onAddYear?: (
+    year: number,
+    transferMode?: 'none' | 'balances' | 'definitions_only',
+    sourceYear?: number
+  ) => void;
+  onTransferPreviousYearBalances?: (
+    mode?: 'balances' | 'definitions_only',
+    sourceYear?: number,
+    targetYear?: number
+  ) => void;
   onAddManualMovement: (movement: Omit<MizanMovement, 'id' | 'tarih' | 'toplamTutar'>) => void;
   onClearMizan: () => void;
   onDeleteStockItem: (id: string) => void;
@@ -156,8 +164,11 @@ export const MizanView: React.FC<MizanViewProps> = ({
   const [editingCompanyNewName, setEditingCompanyNewName] = useState<string>('');
   const [isAddYearModalOpen, setIsAddYearModalOpen] = useState(false);
   const [newYearInput, setNewYearInput] = useState<number>(2027);
+  const [newYearTransferMode, setNewYearTransferMode] = useState<
+    'none' | 'balances' | 'definitions_only'
+  >('none');
 
-  // Check if there are items from previous year to offer balance transfer
+  // Check if there are items from previous year to offer balance or catalog-only transfer
   const previousYear = activeYear - 1;
   const previousYearItemsCount = useMemo(() => {
     if (!allMizanStockItems) return 0;
@@ -167,6 +178,31 @@ export const MizanView: React.FC<MizanViewProps> = ({
       return c === activeCompany && y === previousYear && st.kalanMiktar > 0;
     }).length;
   }, [allMizanStockItems, activeCompany, previousYear, companies]);
+
+  const previousYearAllItemsCount = useMemo(() => {
+    if (!allMizanStockItems) return 0;
+    return allMizanStockItems.filter((st) => {
+      const c = st.companyName || companies[0] || 'Varsayılan Şirket';
+      const y = st.year || 2026;
+      return c === activeCompany && y === previousYear;
+    }).length;
+  }, [allMizanStockItems, activeCompany, previousYear, companies]);
+
+  const newYearSourceYear = Number(newYearInput) - 1;
+  const newYearSourceCounts = useMemo(() => {
+    if (!allMizanStockItems || isNaN(newYearSourceYear)) {
+      return { total: 0, positive: 0 };
+    }
+    const items = allMizanStockItems.filter((st) => {
+      const c = st.companyName || companies[0] || 'Varsayılan Şirket';
+      const y = st.year || 2026;
+      return c === activeCompany && y === newYearSourceYear;
+    });
+    return {
+      total: items.length,
+      positive: items.filter((st) => st.kalanMiktar > 0).length,
+    };
+  }, [allMizanStockItems, activeCompany, newYearSourceYear, companies]);
 
   // Edit stock item state
   const [editingStockItem, setEditingStockItem] = useState<MizanStockItem | null>(null);
@@ -4204,26 +4240,54 @@ export const MizanView: React.FC<MizanViewProps> = ({
             </div>
 
             {/* 3. DÖNEM DEVİR İŞLEMLERİ */}
-            {previousYearItemsCount > 0 && (
+            {previousYearAllItemsCount > 0 && (
               <div className="p-3.5 bg-amber-50 border border-amber-200/80 rounded-xl space-y-2.5 pt-3">
                 <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
                   <RefreshCw className="w-4 h-4 text-amber-600" />
-                  <span>Dönem Sonu Bakiye Devir İmkanı</span>
+                  <span>Dönem Sonu Devir Seçenekleri</span>
                 </div>
                 <p className="text-[11px] text-amber-800">
-                  {activeYear - 1} mali yılı sonundaki <strong>{previousYearItemsCount} ürünün</strong> kalan stok bakiyesini {activeYear} yılına açılış devir bakiyesi olarak otomatik aktarabilirsiniz.
+                  {activeYear - 1} mali yılındaki <strong>{previousYearAllItemsCount} stok kartını</strong> (
+                  {previousYearItemsCount} pozitif bakiyeli) {activeYear} yılına aktarabilirsiniz:
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (onTransferPreviousYearBalances) onTransferPreviousYearBalances();
-                    setIsCompanyYearSettingsModalOpen(false);
-                  }}
-                  className="w-full py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>{activeYear - 1} Yılı Bakiyelerini {activeYear} Yılına Devir Et</span>
-                </button>
+                <div className="space-y-2">
+                  {previousYearItemsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onTransferPreviousYearBalances) {
+                          onTransferPreviousYearBalances('balances', activeYear - 1, activeYear);
+                        }
+                        setIsCompanyYearSettingsModalOpen(false);
+                      }}
+                      className="w-full py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>
+                        {activeYear - 1} Yılı Bakiyelerini {activeYear} Yılına Devir Et ({previousYearItemsCount} Ürün)
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onTransferPreviousYearBalances) {
+                        onTransferPreviousYearBalances(
+                          'definitions_only',
+                          activeYear - 1,
+                          activeYear
+                        );
+                      }
+                      setIsCompanyYearSettingsModalOpen(false);
+                    }}
+                    className="w-full py-2 bg-white hover:bg-amber-100/70 text-amber-900 border border-amber-300 font-bold text-xs rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-amber-700" />
+                    <span>
+                      Sadece Stok İsimleri, Birimleri ve Kategorileri Devir Et ({previousYearAllItemsCount} Kart)
+                    </span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -4326,7 +4390,8 @@ export const MizanView: React.FC<MizanViewProps> = ({
                 e.preventDefault();
                 const yr = Number(newYearInput);
                 if (isNaN(yr) || yr < 2000 || yr > 2100) return;
-                if (onAddYear) onAddYear(yr);
+                if (onAddYear) onAddYear(yr, newYearTransferMode, newYearSourceYear);
+                setNewYearTransferMode('none');
                 setNewYearInput(2027);
                 setIsAddYearModalOpen(false);
               }}
@@ -4342,18 +4407,109 @@ export const MizanView: React.FC<MizanViewProps> = ({
                   min={2000}
                   max={2100}
                   value={newYearInput}
-                  onChange={(e) => setNewYearInput(Number(e.target.value))}
+                  onChange={(e) => {
+                    const nextYr = Number(e.target.value);
+                    setNewYearInput(nextYr);
+                    setNewYearTransferMode('none');
+                  }}
                   className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm font-mono font-bold focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                 />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Mizanı {newYearInput} yılına geçirdiğinizde o yıl için mizan sıfırdan başlar ve isteğe bağlı olarak devir bakiyesi aktarabilirsiniz.
-                </p>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-700">
+                  Devir Seçeneği ({newYearSourceYear} Yılından):
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs cursor-pointer transition-colors ${
+                    newYearTransferMode === 'none'
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="yearTransferMode"
+                    value="none"
+                    checked={newYearTransferMode === 'none'}
+                    onChange={() => setNewYearTransferMode('none')}
+                    className="mt-0.5 accent-emerald-600"
+                  />
+                  <div>
+                    <div className="font-bold">Sıfırdan Başlat (Devir Yapma)</div>
+                    <div className="text-[11px] text-slate-500">
+                      {newYearInput} yılı boş olarak açılır; dilerseniz sonradan devir yapabilirsiniz.
+                    </div>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
+                    newYearSourceCounts.total === 0
+                      ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed opacity-70'
+                      : newYearTransferMode === 'definitions_only'
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-950 cursor-pointer'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="yearTransferMode"
+                    value="definitions_only"
+                    disabled={newYearSourceCounts.total === 0}
+                    checked={newYearTransferMode === 'definitions_only'}
+                    onChange={() => setNewYearTransferMode('definitions_only')}
+                    className="mt-0.5 accent-emerald-600"
+                  />
+                  <div>
+                    <div className="font-bold">
+                      Sadece Stok İsimleri, Birimleri ve Kategorileri Devir Et
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {newYearSourceCounts.total > 0
+                        ? `${newYearSourceYear} yılındaki ${newYearSourceCounts.total} stok kartı miktar ve tutarları 0 olarak aktarılır.`
+                        : `${newYearSourceYear} yılında kayıtlı stok kartı bulunmuyor.`}
+                    </div>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
+                    newYearSourceCounts.positive === 0
+                      ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed opacity-70'
+                      : newYearTransferMode === 'balances'
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-950 cursor-pointer'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="yearTransferMode"
+                    value="balances"
+                    disabled={newYearSourceCounts.positive === 0}
+                    checked={newYearTransferMode === 'balances'}
+                    onChange={() => setNewYearTransferMode('balances')}
+                    className="mt-0.5 accent-emerald-600"
+                  />
+                  <div>
+                    <div className="font-bold">Bakiyeleriyle Birlikte Devir Et</div>
+                    <div className="text-[11px] text-slate-500">
+                      {newYearSourceCounts.positive > 0
+                        ? `${newYearSourceYear} yılındaki ${newYearSourceCounts.positive} pozitif bakiyeli ürün açılış devir bakiyesiyle aktarılır.`
+                        : `${newYearSourceYear} yılında pozitif stok bakiyesi bulunmuyor.`}
+                    </div>
+                  </div>
+                </label>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setIsAddYearModalOpen(false)}
+                  onClick={() => {
+                    setNewYearTransferMode('none');
+                    setIsAddYearModalOpen(false);
+                  }}
                   className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
                 >
                   İptal

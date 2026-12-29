@@ -441,7 +441,11 @@ export default function App() {
     showToast(`🏢 "${oldName}" şirket ismi "${trimmed}" olarak değiştirildi.`);
   };
 
-  const handleAddYear = (newYear: number) => {
+  const handleAddYear = (
+    newYear: number,
+    transferMode: 'none' | 'balances' | 'definitions_only' = 'none',
+    sourceYear?: number
+  ) => {
     if (isNaN(newYear) || newYear < 2000 || newYear > 2100) {
       showToast('Geçersiz mali yıl.');
       return;
@@ -450,6 +454,12 @@ export default function App() {
       setYears((prev) => [...prev, newYear].sort((a, b) => a - b));
     }
     setActiveYear(newYear);
+
+    if (transferMode !== 'none') {
+      handleTransferPreviousYearBalances(transferMode, sourceYear ?? newYear - 1, newYear);
+      return;
+    }
+
     showToast(`📅 ${newYear} yılı eklendi ve Mizan ${newYear} yılı için açıldı.`);
   };
 
@@ -1093,38 +1103,136 @@ export default function App() {
     });
   }, [mizanMovements, activeCompany, activeYear]);
 
-  // Transfer previous year remaining stock balances to active year as opening balance
-  const handleTransferPreviousYearBalances = () => {
-    const prevYear = activeYear - 1;
+  // Transfer previous year stock balances OR only stock names, units, and categories to target year
+  const handleTransferPreviousYearBalances = (
+    mode: 'balances' | 'definitions_only' = 'balances',
+    customSourceYear?: number,
+    customTargetYear?: number
+  ) => {
+    const targetYear = customTargetYear ?? activeYear;
+    const prevYear = customSourceYear ?? targetYear - 1;
     const prevYearItems = mizanStockItems.filter((st) => {
       const c = st.companyName || DEFAULT_COMPANIES[0];
       const y = st.year || 2026;
-      return c === activeCompany && y === prevYear && st.kalanMiktar > 0;
+      if (c !== activeCompany || y !== prevYear) return false;
+      return mode === 'definitions_only' ? true : st.kalanMiktar > 0;
     });
 
     if (prevYearItems.length === 0) {
-      showToast(`${prevYear} yılına ait aktarılacak pozitif stok bakiyesi bulunamadı.`);
+      showToast(
+        mode === 'definitions_only'
+          ? `${prevYear} yılına ait aktarılacak stok kartı bulunamadı.`
+          : `${prevYear} yılına ait aktarılacak pozitif stok bakiyesi bulunamadı.`
+      );
       return;
     }
 
-    const today = `${activeYear}-01-01`;
+    const today = `${targetYear}-01-01`;
     const newMovements: MizanMovement[] = [];
-
     const getStockKey = (uAdi: string, brm: string) =>
       `${toTurkishLower(uAdi || '').trim()}_${toTurkishLower(brm || 'Adet').trim()}`;
+
+    // Ensure all transferred categories exist in mizanCategories
+    const categoriesToEnsure: string[] = Array.from(
+      new Set<string>(
+        prevYearItems
+          .map((item) => (item.kategori || '').trim())
+          .filter((cat) => cat.length > 0)
+      )
+    );
+    if (categoriesToEnsure.length > 0) {
+      setMizanCategories((prev) => {
+        const next = [...prev];
+        let changed = false;
+        categoriesToEnsure.forEach((cat) => {
+          if (!next.some((existing) => turkishEqual(existing, cat))) {
+            next.push(cat);
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
+    }
+
+    if (mode === 'definitions_only') {
+      const existingKeys = new Set<string>(
+        mizanStockItems
+          .filter((st) => {
+            const c = st.companyName || DEFAULT_COMPANIES[0];
+            const y = st.year || 2026;
+            return c === activeCompany && y === targetYear;
+          })
+          .map((st) => getStockKey(st.urunAdi, st.birim))
+      );
+
+      const newItemsToAdd: MizanStockItem[] = [];
+      const seenKeys = new Set<string>();
+
+      prevYearItems.forEach((item, idx) => {
+        const key = getStockKey(item.urunAdi, item.birim);
+        if (seenKeys.has(key) || existingKeys.has(key)) return;
+        seenKeys.add(key);
+
+        const kdv = Number.isFinite(Number(item.kdvOrani)) ? Number(item.kdvOrani) : 20;
+        newItemsToAdd.push({
+          id: `stock-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
+          companyName: activeCompany,
+          year: targetYear,
+          urunAdi: item.urunAdi,
+          kategori: item.kategori || mizanCategories[0] || 'Diğer',
+          birim: item.birim || 'Adet',
+          toplamGiris: 0,
+          toplamCikis: 0,
+          kalanMiktar: 0,
+          ortalamaBirimFiyat: 0,
+          kdvOrani: kdv,
+          toplamDeger: 0,
+          toplamKdvTutari: 0,
+          toplamKdvDahilDeger: 0,
+          sonIslemTarihi: today,
+          hareketSayisi: 0,
+        });
+      });
+
+      if (newItemsToAdd.length === 0) {
+        showToast(
+          `${prevYear} yılındaki tüm stok isimleri ve kategorileri ${targetYear} yılında zaten mevcut.`
+        );
+      } else {
+        setMizanStockItems((prevStock) => {
+          const targetKeys = new Set<string>(
+            prevStock
+              .filter((st) => {
+                const c = st.companyName || DEFAULT_COMPANIES[0];
+                const y = st.year || 2026;
+                return c === activeCompany && y === targetYear;
+              })
+              .map((st) => getStockKey(st.urunAdi, st.birim))
+          );
+          const uniqueToAppend = newItemsToAdd.filter(
+            (st) => !targetKeys.has(getStockKey(st.urunAdi, st.birim))
+          );
+          return [...prevStock, ...uniqueToAppend];
+        });
+        showToast(
+          `✅ ${prevYear} yılından ${newItemsToAdd.length} ürünün adı, birimi ve kategorisi bakiyesiz (0) olarak ${targetYear} yılına devredildi!`
+        );
+      }
+      return;
+    }
 
     setMizanStockItems((prevStock) => {
       // Keep other companies / years
       const otherStock = prevStock.filter((st) => {
         const c = st.companyName || DEFAULT_COMPANIES[0];
         const y = st.year || 2026;
-        return !(c === activeCompany && y === activeYear);
+        return !(c === activeCompany && y === targetYear);
       });
 
       const activeStock = prevStock.filter((st) => {
         const c = st.companyName || DEFAULT_COMPANIES[0];
         const y = st.year || 2026;
-        return c === activeCompany && y === activeYear;
+        return c === activeCompany && y === targetYear;
       });
 
       const stockMap = new Map<string, MizanStockItem>();
@@ -1141,7 +1249,7 @@ export default function App() {
         newMovements.push({
           id: `mov-devir-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
           companyName: activeCompany,
-          year: activeYear,
+          year: targetYear,
           tarih: today,
           islemTipi: 'giris',
           urunAdi: item.urunAdi,
@@ -1168,7 +1276,7 @@ export default function App() {
           stockMap.set(key, {
             id: `stock-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
             companyName: activeCompany,
-            year: activeYear,
+            year: targetYear,
             urunAdi: item.urunAdi,
             kategori: item.kategori,
             birim: item.birim,
@@ -1190,7 +1298,7 @@ export default function App() {
     });
 
     setMizanMovements((prev) => [...newMovements, ...prev]);
-    showToast(`✅ ${prevYear} yılından ${prevYearItems.length} ürünün devir bakiyesi ${activeYear} yılına başarıyla aktarıldı!`);
+    showToast(`✅ ${prevYear} yılından ${prevYearItems.length} ürünün devir bakiyesi ${targetYear} yılına başarıyla aktarıldı!`);
   };
 
   // 🌟 MİZANA STOK EKLE (+) ACTION
